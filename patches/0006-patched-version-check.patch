@@ -1,13 +1,17 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 83bf7b1e0f5858980c3fa96a68e20fd326b1f557 Mon Sep 17 00:00:00 2001
 From: Pavle012 <pavle@example.invalid>
-Date: Tue, 24 Nov 2026 14:53:00 +0100
+Date: Sat, 5 Dec 2026 17:49:23 +0100
 Subject: [PATCH] Check for patched launcher releases
 
+---
+ apps/app-frontend/src/App.vue | 95 ++++++++++++++++++++++++++---------
+ 1 file changed, 72 insertions(+), 23 deletions(-)
+
 diff --git a/apps/app-frontend/src/App.vue b/apps/app-frontend/src/App.vue
-index 0844b05..f3b21a9 100644
+index 653a013..9e2bf34 100644
 --- a/apps/app-frontend/src/App.vue
 +++ b/apps/app-frontend/src/App.vue
-@@ -1602,6 +1602,19 @@ const updatePopupMessages = defineMessages({
+@@ -1596,6 +1596,19 @@ const updatePopupMessages = defineMessages({
  		id: 'app.update-popup.title',
  		defaultMessage: 'Update available',
  	},
@@ -27,7 +31,7 @@ index 0844b05..f3b21a9 100644
  	downloadComplete: {
  		id: 'app.update-popup.download-complete',
  		defaultMessage: 'Download complete',
-@@ -1736,14 +1749,13 @@ function showDelayedUpdatePopup() {
+@@ -1730,14 +1743,13 @@ function showDelayedUpdatePopup() {
  }
  
  async function checkUpdates() {
@@ -45,12 +49,30 @@ index 0844b05..f3b21a9 100644
  		return
  	}
  
-@@ -1792,31 +1804,50 @@ async function checkUpdates() {
+@@ -1786,31 +1798,68 @@ async function checkUpdates() {
  	)
  }
  
 -async function checkLinuxUpdates() {
-+let notifiedPatchedVersion: string | null = null
++let notifiedPatchedVersion = null
++
++function parsePatchedVersion(version) {
++	const match = String(version ?? '')
++		.replace(/^v/, '')
++		.match(/^(\d+)\.(\d+)\.(\d+)(?:-[^.]+(?:\.(\d+))?)?/)
++	if (!match) return null
++	return [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4] ?? 0)]
++}
++
++function isNewerPatchedVersion(latest, current) {
++	const a = parsePatchedVersion(latest)
++	const b = parsePatchedVersion(current)
++	if (!a || !b) return latest !== current
++	for (let i = 0; i < a.length; i++) {
++		if (a[i] !== b[i]) return a[i] > b[i]
++	}
++	return false
++}
 +
 +async function checkPatchedUpdates() {
  	try {
@@ -88,7 +110,7 @@ index 0844b05..f3b21a9 100644
 +
 +		if (
 +			latestVersion &&
-+			latestVersion !== currentVersion &&
++			isNewerPatchedVersion(latestVersion, currentVersion) &&
 +			latestVersion !== notifiedPatchedVersion
 +		) {
 +			notifiedPatchedVersion = latestVersion
@@ -115,3 +137,6 @@ index 0844b05..f3b21a9 100644
  	}
  }
  
+-- 
+2.53.0
+

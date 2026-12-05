@@ -1,10 +1,23 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 8eafe4a09ba0ca55ae1e3991c623f8f7c92f5f45 Mon Sep 17 00:00:00 2001
 From: Pavle012 <pavle@example.invalid>
-Date: Tue, 24 Nov 2026 14:53:00 +0100
+Date: Sat, 5 Dec 2026 17:48:59 +0100
 Subject: [PATCH] Add AstralRinth instance migration
 
+---
+ apps/app-frontend/src/App.vue                 |  6 ++
+ .../astralrinth/AstralRinthMigrationModal.vue | 64 +++++++++++++
+ .../resource-management-settings/index.vue    | 23 ++++-
+ apps/app-frontend/src/helpers/settings.ts     | 12 +++
+ apps/app/build.rs                             |  3 +
+ apps/app/src/api/settings.rs                  | 20 +++-
+ packages/app-lib/src/api/settings.rs          | 96 +++++++++++++++++++
+ .../app-lib/src/state/legacy_converter.rs     | 26 ++++-
+ packages/app-lib/src/state/mod.rs             |  2 +-
+ 9 files changed, 244 insertions(+), 8 deletions(-)
+ create mode 100644 apps/app-frontend/src/components/ui/astralrinth/AstralRinthMigrationModal.vue
+
 diff --git a/apps/app-frontend/src/App.vue b/apps/app-frontend/src/App.vue
-index 0844b05..e3b1b70 100644
+index d8da362..653a013 100644
 --- a/apps/app-frontend/src/App.vue
 +++ b/apps/app-frontend/src/App.vue
 @@ -111,6 +111,7 @@ import SharedInstanceModals from '@/features/library/shared-instances/shared-ins
@@ -15,7 +28,7 @@ index 0844b05..e3b1b70 100644
  import NewUpdateModal from '@/features/updates/new-update-modal/index.vue'
  import { getAccountAppearance, rememberAccountAppearance } from '@/helpers/account-appearance.ts'
  import {
-@@ -790,6 +791,9 @@ async function setupApp() {
+@@ -788,6 +789,9 @@ async function setupApp() {
  	stateInitialized.value = true
  	debugStartup('App state initialized')
  	await traceStartupStep('Render initialized app', nextTick)
@@ -25,7 +38,7 @@ index 0844b05..e3b1b70 100644
  	await newUpdateModal.value?.notifyForVersion(version, pending_update_toast_for_version)
  
  	await traceStartupStep('Register window resize listener', () =>
-@@ -980,6 +984,7 @@ const updateToPlayModal = ref()
+@@ -972,6 +976,7 @@ const updateToPlayModal = ref()
  const modrinthLoginModal = ref()
  const appSettingsModal = ref()
  const newUpdateModal = ref()
@@ -33,7 +46,7 @@ index 0844b05..e3b1b70 100644
  
  const settingsActions = provideSettingsActions({
  	openSettings: () => appSettingsModal.value?.show(),
-@@ -2007,6 +2012,7 @@ provideAppUpdateDownloadProgress(appUpdateDownload)
+@@ -1996,6 +2001,7 @@ provideAppUpdateDownloadProgress(appUpdateDownload)
  			</div>
  		</Transition>
  		<AppSettingsModal ref="appSettingsModal" />
@@ -43,14 +56,13 @@ index 0844b05..e3b1b70 100644
  			<ModrinthAccountRequiredModal ref="modrinthLoginModal" :request-auth="requestModrinthAuth" />
 diff --git a/apps/app-frontend/src/components/ui/astralrinth/AstralRinthMigrationModal.vue b/apps/app-frontend/src/components/ui/astralrinth/AstralRinthMigrationModal.vue
 new file mode 100644
-index 0000000..7af1f1d
+index 0000000..80a42d3
 --- /dev/null
 +++ b/apps/app-frontend/src/components/ui/astralrinth/AstralRinthMigrationModal.vue
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,64 @@
 +<script setup lang="ts">
 +import { ConfirmModal } from '@modrinth/ui'
 +import { ref } from 'vue'
-+import type { InstanceType } from 'vue'
 +
 +import {
 +	astralrinthStatus,
@@ -165,10 +177,10 @@ index ae1fefe..8bf01e5 100644
  			<h2 class="m-0 text-lg font-semibold text-contrast mt-4">
  				{{ formatMessage(messages.maximumConcurrentDownloadsTitle) }}
 diff --git a/apps/app-frontend/src/helpers/settings.ts b/apps/app-frontend/src/helpers/settings.ts
-index 29a9e79..48b842f 100644
+index 1dd1534..ec4b63b 100644
 --- a/apps/app-frontend/src/helpers/settings.ts
 +++ b/apps/app-frontend/src/helpers/settings.ts
-@@ -137,6 +137,18 @@ export async function set(settings: AppSettings) {
+@@ -138,6 +138,18 @@ export async function set(settings: AppSettings) {
  	return await invoke('plugin:settings|settings_set', { settings })
  }
  
@@ -188,13 +200,13 @@ index 29a9e79..48b842f 100644
  	return await invoke('plugin:settings|cancel_directory_change')
  }
 diff --git a/apps/app/build.rs b/apps/app/build.rs
-index f53ffdf..07a1bef 100644
+index bc90b2c..6475e48 100644
 --- a/apps/app/build.rs
 +++ b/apps/app/build.rs
-@@ -344,6 +344,9 @@ fn main() {
-                         "store_set_cache_limit",
-                         "cancel_directory_change",
+@@ -352,6 +352,9 @@ fn main() {
                          "default_app_directory",
+                         "settings_sandbox_unavailable_reason",
+                         "reset_analytics_installation_id",
 +                        "astralrinth_status",
 +                        "port_astralrinth_instances",
 +                        "remove_astralrinth",
@@ -202,15 +214,15 @@ index f53ffdf..07a1bef 100644
                      .default_permission(
                          DefaultPermissionRule::AllowAllCommands,
 diff --git a/apps/app/src/api/settings.rs b/apps/app/src/api/settings.rs
-index 8068f68..f83714f 100644
+index 454a9df..a159ad3 100644
 --- a/apps/app/src/api/settings.rs
 +++ b/apps/app/src/api/settings.rs
-@@ -11,11 +11,29 @@ pub fn init<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
-             store_cleanup,
-             store_set_cache_limit,
+@@ -13,11 +13,29 @@ pub fn init<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
              cancel_directory_change,
--            default_app_directory
-+            default_app_directory,
+             default_app_directory,
+             settings_sandbox_unavailable_reason,
+-            reset_analytics_installation_id
++            reset_analytics_installation_id,
 +            astralrinth_status,
 +            port_astralrinth_instances,
 +            remove_astralrinth
@@ -237,12 +249,12 @@ index 8068f68..f83714f 100644
  pub async fn default_app_directory() -> Result<std::path::PathBuf> {
      Ok(settings::default_app_directory().await?)
 diff --git a/packages/app-lib/src/api/settings.rs b/packages/app-lib/src/api/settings.rs
-index 08d2321..211a2b4 100644
+index cf0e3fb..f99a86d 100644
 --- a/packages/app-lib/src/api/settings.rs
 +++ b/packages/app-lib/src/api/settings.rs
-@@ -5,6 +5,102 @@ pub use crate::{
-     State,
-     state::{Hooks, MemorySettings, Settings, WindowSize},
+@@ -8,6 +8,102 @@ pub use crate::{
+         WindowSize,
+     },
  };
 +use std::path::{Path, PathBuf};
 +
@@ -341,13 +353,13 @@ index 08d2321..211a2b4 100644
 +    Ok(())
 +}
  
- pub async fn store_usage() -> crate::Result<StoreUsage> {
-     let state = State::get().await?;
+ /// Why sandboxing can't be set up on this system, or [`None`] if it's available.
+ pub async fn sandbox_unavailable_reason() -> crate::Result<Option<String>> {
 diff --git a/packages/app-lib/src/state/legacy_converter.rs b/packages/app-lib/src/state/legacy_converter.rs
-index 13901e4..d3a4cd4 100644
+index b2a6a1c..df26fe5 100644
 --- a/packages/app-lib/src/state/legacy_converter.rs
 +++ b/packages/app-lib/src/state/legacy_converter.rs
-@@ -29,7 +29,7 @@ pub async fn migrate_legacy_data<'a, E>(exec: E) -> crate::Result<()>
+@@ -30,7 +30,7 @@ pub async fn migrate_legacy_data<'a, E>(exec: E) -> crate::Result<()>
  where
      E: sqlx::Executor<'a, Database = sqlx::Sqlite> + Copy,
  {
@@ -356,7 +368,7 @@ index 13901e4..d3a4cd4 100644
  
      if settings.migrated {
          return Ok(());
-@@ -38,10 +38,25 @@ where
+@@ -39,10 +39,25 @@ where
      let Some(old_launcher_root) = default_settings_dir() else {
          return Ok(());
      };
@@ -382,7 +394,7 @@ index 13901e4..d3a4cd4 100644
  
      if let Ok(legacy_settings) =
          read_json::<LegacySettings>(&settings_path, &io_semaphore).await
-@@ -375,6 +390,7 @@ where
+@@ -376,6 +391,7 @@ where
                      },
                  )
                  .await?;
@@ -390,7 +402,7 @@ index 13901e4..d3a4cd4 100644
              }
          }
  
-@@ -392,11 +408,13 @@ where
+@@ -393,11 +409,13 @@ where
          )
          .await?;
  
@@ -408,10 +420,10 @@ index 13901e4..d3a4cd4 100644
  
  struct LegacyInstanceUpsert {
 diff --git a/packages/app-lib/src/state/mod.rs b/packages/app-lib/src/state/mod.rs
-index 6f3330e..5267d83 100644
+index 5ca888d..ef47116 100644
 --- a/packages/app-lib/src/state/mod.rs
 +++ b/packages/app-lib/src/state/mod.rs
-@@ -76,7 +76,7 @@ mod mr_auth;
+@@ -79,7 +79,7 @@ mod mr_auth;
  
  pub use self::mr_auth::*;
  
@@ -420,3 +432,6 @@ index 6f3330e..5267d83 100644
  
  pub mod attached_world_data;
  pub mod hidden_instances;
+-- 
+2.53.0
+
