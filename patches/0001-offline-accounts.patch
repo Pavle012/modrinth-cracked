@@ -1,6 +1,6 @@
-From d56f3752c1e9b60f8979156d1bfc300e20cc23dd Mon Sep 17 00:00:00 2001
+From de0c0ccb42b9fa3b77c2242d7ad8aa24641c7b2d Mon Sep 17 00:00:00 2001
 From: Pavle012 <pavle@example.invalid>
-Date: Fri, 20 Nov 2026 20:23:15 +0000
+Date: Sat, 5 Dec 2026 17:39:34 +0100
 Subject: [PATCH] Add offline accounts
 
 Adds username-only offline accounts alongside Microsoft accounts.
@@ -17,11 +17,12 @@ legacy, and skip the Mojang session join.
  packages/app-lib/src/api/instance/run.rs      |   3 +-
  packages/app-lib/src/api/minecraft_auth.rs    |  20 +++
  packages/app-lib/src/api/minecraft_skins.rs   |   3 +
- packages/app-lib/src/launcher/args.rs         |  10 +-
+ packages/app-lib/src/launcher/args.rs         |   6 +-
+ packages/app-lib/src/launcher/mod.rs          |   6 +
  packages/app-lib/src/state/minecraft_auth.rs  |  62 +++++++-
  packages/app-lib/src/util/mod.rs              |   1 +
  packages/app-lib/src/util/offline_account.rs  | 150 ++++++++++++++++++
- 12 files changed, 372 insertions(+), 10 deletions(-)
+ 13 files changed, 375 insertions(+), 9 deletions(-)
  create mode 100644 packages/app-lib/src/util/offline_account.rs
 
 diff --git a/apps/app-frontend/src/app/shell/sidebar/index.vue b/apps/app-frontend/src/app/shell/sidebar/index.vue
@@ -50,7 +51,7 @@ index a431fa5..aaf5327 100644
  							{{ formatMessage(messages.playingAs) }}
  						</h3>
 diff --git a/apps/app-frontend/src/features/minecraft-accounts/accounts-card.vue b/apps/app-frontend/src/features/minecraft-accounts/accounts-card.vue
-index 651b377..22ed29a 100644
+index d73d789..a4759bf 100644
 --- a/apps/app-frontend/src/features/minecraft-accounts/accounts-card.vue
 +++ b/apps/app-frontend/src/features/minecraft-accounts/accounts-card.vue
 @@ -9,6 +9,10 @@
@@ -130,7 +131,7 @@ index 651b377..22ed29a 100644
  </template>
  
  <script setup lang="ts">
-@@ -93,23 +146,29 @@ import {
+@@ -93,22 +146,28 @@ import {
  	RadioButtonIcon,
  	SpinnerIcon,
  	TrashIcon,
@@ -155,13 +156,12 @@ index 651b377..22ed29a 100644
  
  import { useAppEvent } from '@/composables/use-app-event'
  import { handleSevereError } from '@/composables/use-error.js'
- import { trackEvent } from '@/helpers/analytics'
  import {
 +	add_offline_user,
  	get_default_user,
  	login as login_flow,
  	remove_user,
-@@ -132,6 +191,7 @@ type MinecraftCredential = {
+@@ -131,6 +190,7 @@ type MinecraftCredential = {
  		id: string
  		name: string
  	}
@@ -169,7 +169,7 @@ index 651b377..22ed29a 100644
  }
  
  const accounts: Ref<MinecraftCredential[]> = ref([])
-@@ -189,6 +249,7 @@ defineExpose({
+@@ -188,6 +248,7 @@ defineExpose({
  	setEquippedSkin,
  	setLoginDisabled,
  	login,
@@ -177,7 +177,7 @@ index 651b377..22ed29a 100644
  	loginDisabled,
  })
  
-@@ -244,6 +305,30 @@ async function login() {
+@@ -242,6 +303,30 @@ async function login() {
  	loginDisabled.value = false
  }
  
@@ -208,7 +208,7 @@ index 651b377..22ed29a 100644
  async function logout(id: string) {
  	await remove_user(id).catch(handleError)
  	await refreshValues()
-@@ -286,5 +371,26 @@ const messages = defineMessages({
+@@ -283,5 +368,26 @@ const messages = defineMessages({
  		id: 'minecraft-account.sign-in',
  		defaultMessage: 'Sign in to Minecraft',
  	},
@@ -257,7 +257,7 @@ index 94bd13e..bf702cd 100644
   * Returns a list of users
   * @returns {Promise<Credential[]>}
 diff --git a/apps/app/build.rs b/apps/app/build.rs
-index f53ffdf..24028c5 100644
+index dae9f52..f8ecff5 100644
 --- a/apps/app/build.rs
 +++ b/apps/app/build.rs
 @@ -14,6 +14,7 @@ fn main() {
@@ -269,10 +269,10 @@ index f53ffdf..24028c5 100644
                          "get_default_user",
                          "set_default_user",
 diff --git a/apps/app/src/api/auth.rs b/apps/app/src/api/auth.rs
-index 1a59db1..c0de9a1 100644
+index b9a2cf5..3169489 100644
 --- a/apps/app/src/api/auth.rs
 +++ b/apps/app/src/api/auth.rs
-@@ -10,6 +10,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
+@@ -12,6 +12,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
          .invoke_handler(tauri::generate_handler![
              check_reachable,
              login,
@@ -280,8 +280,8 @@ index 1a59db1..c0de9a1 100644
              remove_user,
              get_default_user,
              set_default_user,
-@@ -84,6 +85,12 @@ pub async fn login<R: Runtime>(
-     Ok(None)
+@@ -159,6 +160,12 @@ async fn sign_in<R: Runtime>(
+     Ok(SignInOutcome::TimedOut)
  }
  
 +/// Adds an offline account (no Microsoft login) and makes it the active one.
@@ -294,10 +294,10 @@ index 1a59db1..c0de9a1 100644
  pub async fn remove_user(user: uuid::Uuid) -> Result<()> {
      Ok(minecraft_auth::remove_user(user).await?)
 diff --git a/packages/app-lib/src/api/instance/run.rs b/packages/app-lib/src/api/instance/run.rs
-index d5c3f30..2290da3 100644
+index ae704b0..e7f0566 100644
 --- a/packages/app-lib/src/api/instance/run.rs
 +++ b/packages/app-lib/src/api/instance/run.rs
-@@ -225,7 +225,8 @@ async fn run_credentials(
+@@ -228,7 +228,8 @@ async fn run_credentials(
          mc_set_options.push(("fullscreen".to_string(), "true".to_string()));
      }
  
@@ -308,10 +308,10 @@ index d5c3f30..2290da3 100644
      {
          let server_id = uuid::Uuid::new_v4().to_string();
 diff --git a/packages/app-lib/src/api/minecraft_auth.rs b/packages/app-lib/src/api/minecraft_auth.rs
-index d3a07f1..ab44793 100644
+index d7d4696..21cb2ce 100644
 --- a/packages/app-lib/src/api/minecraft_auth.rs
 +++ b/packages/app-lib/src/api/minecraft_auth.rs
-@@ -48,6 +48,26 @@ pub async fn finish_login(
+@@ -51,6 +51,26 @@ pub async fn finish_login(
      Ok(credentials)
  }
  
@@ -367,45 +367,79 @@ index 822bf33..6f1cd0a 100644
      set_pending_skin_change(PendingSkinChange::Unequip {
          selected_credentials,
 diff --git a/packages/app-lib/src/launcher/args.rs b/packages/app-lib/src/launcher/args.rs
-index a59dcc7..3fd7819 100644
+index 548d84d..6d6d248 100644
 --- a/packages/app-lib/src/launcher/args.rs
 +++ b/packages/app-lib/src/launcher/args.rs
-@@ -265,6 +265,11 @@ pub async fn get_minecraft_arguments(
-     quick_play_version: QuickPlayVersion,
- ) -> crate::Result<Vec<String>> {
-     let access_token = credentials.access_token.clone();
+@@ -233,6 +233,7 @@ pub fn get_minecraft_arguments(
+     access_token: &str,
+     username: &str,
+     uuid: Uuid,
++    user_type: &str,
+     version: &str,
+     asset_index_name: &str,
+     game_directory: &Path,
+@@ -255,6 +256,7 @@ pub fn get_minecraft_arguments(
+                     access_token,
+                     username,
+                     uuid,
++                    user_type,
+                     version,
+                     asset_index_name,
+                     game_directory,
+@@ -274,6 +276,7 @@ pub fn get_minecraft_arguments(
+                 access_token,
+                 username,
+                 uuid,
++                user_type,
+                 version,
+                 asset_index_name,
+                 game_directory,
+@@ -306,6 +309,7 @@ fn parse_minecraft_argument(
+     access_token: &str,
+     username: &str,
+     uuid: Uuid,
++    user_type: &str,
+     version: &str,
+     asset_index_name: &str,
+     game_directory: &Path,
+@@ -325,7 +329,7 @@ fn parse_minecraft_argument(
+         .replace("${uuid}", &uuid.simple().to_string())
+         .replace("${clientid}", "c4502edb-87c6-40cb-b595-64a280cf8906")
+         .replace("${user_properties}", "{}")
+-        .replace("${user_type}", "msa")
++        .replace("${user_type}", user_type)
+         .replace("${version_name}", version)
+         .replace("${assets_index_name}", asset_index_name)
+         .replace("${game_directory}", &game_directory.to_string_lossy())
+diff --git a/packages/app-lib/src/launcher/mod.rs b/packages/app-lib/src/launcher/mod.rs
+index b15bdd1..b2f0e2f 100644
+--- a/packages/app-lib/src/launcher/mod.rs
++++ b/packages/app-lib/src/launcher/mod.rs
+@@ -1325,6 +1325,11 @@ pub async fn launch_minecraft(
+         sandboxed,
+     );
+ 
 +    let user_type = if credentials.is_offline_account() {
 +        "legacy"
 +    } else {
 +        "msa"
 +    };
-     let profile = credentials.maybe_online_profile().await;
-     let mut parsed_arguments = Vec::new();
- 
-@@ -274,7 +279,7 @@ pub async fn get_minecraft_arguments(
-             &mut parsed_arguments,
-             |arg| {
-                 parse_minecraft_argument(
--                    arg,
-+                    &arg.replace("${user_type}", user_type),
-                     &access_token,
-                     &profile.name,
-                     profile.id,
-@@ -293,7 +298,8 @@ pub async fn get_minecraft_arguments(
-     } else if let Some(legacy_arguments) = legacy_arguments {
-         for x in legacy_arguments.split(' ') {
-             parsed_arguments.push(parse_minecraft_argument(
--                &x.replace(' ', TEMPORARY_REPLACE_CHAR),
-+                &x.replace(' ', TEMPORARY_REPLACE_CHAR)
-+                    .replace("${user_type}", user_type),
-                 &access_token,
-                 &profile.name,
-                 profile.id,
+     let game_args = args::get_minecraft_arguments(
+         args.get(&d::minecraft::ArgumentType::Game)
+             .map(|x| x.as_slice()),
+@@ -1332,6 +1337,7 @@ pub async fn launch_minecraft(
+         &sandbox_session.access_token,
+         &profile.name,
+         profile.id,
++        user_type,
+         &version.id,
+         &version_info.asset_index.id,
+         &instance_path,
 diff --git a/packages/app-lib/src/state/minecraft_auth.rs b/packages/app-lib/src/state/minecraft_auth.rs
-index 4e1a89a..db9bcab 100644
+index 968a37f..de1671d 100644
 --- a/packages/app-lib/src/state/minecraft_auth.rs
 +++ b/packages/app-lib/src/state/minecraft_auth.rs
-@@ -342,6 +342,11 @@ impl Credentials {
+@@ -424,6 +424,11 @@ impl Credentials {
          &mut self,
          exec: impl sqlx::Executor<'_, Database = sqlx::Sqlite> + Copy,
      ) -> crate::Result<()> {
@@ -417,7 +451,7 @@ index 4e1a89a..db9bcab 100644
          // Use a margin of 5 minutes to give e.g. Minecraft and potentially
          // other operations that depend on a fresh token 5 minutes to complete
          // from now, and deal with some classes of clock skew
-@@ -422,6 +427,12 @@ impl Credentials {
+@@ -504,6 +509,12 @@ impl Credentials {
          &self,
          cache_intent: OnlineProfileCacheIntent,
      ) -> Option<Arc<MinecraftProfile>> {
@@ -430,7 +464,7 @@ index 4e1a89a..db9bcab 100644
          let max_age = cache_intent.max_age();
          let stale_profile = {
              let mut profile_cache = PROFILE_CACHE.lock().await;
-@@ -721,6 +732,54 @@ impl Credentials {
+@@ -803,6 +814,54 @@ impl Credentials {
      }
  }
  
@@ -485,7 +519,7 @@ index 4e1a89a..db9bcab 100644
  impl Serialize for Credentials {
      fn serialize<S: Serializer>(
          &self,
-@@ -751,12 +810,13 @@ impl Serialize for Credentials {
+@@ -833,12 +892,13 @@ impl Serialize for Credentials {
                  ),
          };
  
@@ -501,10 +535,10 @@ index 4e1a89a..db9bcab 100644
      }
  }
 diff --git a/packages/app-lib/src/util/mod.rs b/packages/app-lib/src/util/mod.rs
-index 3fa7b83..113e591 100644
+index e5daab3..437fb20 100644
 --- a/packages/app-lib/src/util/mod.rs
 +++ b/packages/app-lib/src/util/mod.rs
-@@ -4,6 +4,7 @@ pub mod fetch;
+@@ -6,6 +6,7 @@ pub mod fetch;
  pub mod io;
  pub mod jre;
  pub mod network;
@@ -669,5 +703,5 @@ index 0000000..7e7c721
 +    }
 +}
 -- 
-2.43.0
+2.53.0
 
