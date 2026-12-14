@@ -439,7 +439,8 @@ diff --git a/packages/app-lib/src/state/minecraft_auth.rs b/packages/app-lib/src
 index 968a37f..de1671d 100644
 --- a/packages/app-lib/src/state/minecraft_auth.rs
 +++ b/packages/app-lib/src/state/minecraft_auth.rs
-@@ -424,6 +424,11 @@ impl Credentials {
+@@ -462,7 +462,12 @@ impl Credentials {
+     async fn refresh(
          &mut self,
          exec: impl sqlx::Executor<'_, Database = sqlx::Sqlite> + Copy,
      ) -> crate::Result<()> {
@@ -448,9 +449,9 @@ index 968a37f..de1671d 100644
 +            return Ok(());
 +        }
 +
-         // Use a margin of 5 minutes to give e.g. Minecraft and potentially
-         // other operations that depend on a fresh token 5 minutes to complete
-         // from now, and deal with some classes of clock skew
+         if !needs_refresh(self.expires) {
+             return Ok(());
+         }
 @@ -504,6 +509,12 @@ impl Credentials {
          &self,
          cache_intent: OnlineProfileCacheIntent,
