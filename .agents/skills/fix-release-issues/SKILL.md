@@ -12,7 +12,7 @@ Fixes open GitHub issues opened by `.github/workflows/release.yml` when a new
 upstream `modrinth/code` release breaks patch application or the CI build/release
 pipeline. The goal is to get the latest release building and published cleanly.
 
-> **Important:** Do **not** close any GitHub issues. The user closes them manually.
+> **Important:** Do **not** commit, push, or close any GitHub issues. The user handles all commits, pushes, and issue closing manually.
 
 ## 1. Check Open Issues and Failed Runs
 
@@ -83,26 +83,17 @@ done
 
 Clean up `/tmp/modrinth-upstream-<tag>` and `/tmp/modrinth-verify-<tag>` once done.
 
-## 4. Push and Confirm the Latest Release Builds
+## 4. Hand Off for Commit, Push, and CI Run
 
-1. Review `git status` and `git diff` in this repo to ensure only the intended patch/workflow changes are present.
-2. Commit and push the fix (if the user has not already instructed otherwise, push so CI can run the updated patches).
-3. Trigger the release workflow manually:
-   ```bash
-   gh workflow run release.yml
-   ```
-   (Pass `-f upstream_tag=<tag>` if a specific tag needs to be built.)
-4. Monitor the triggered run until completion (`gh run watch <run-id>`) or check its status and confirm that:
-   - `check` passes,
-   - all `build` matrix targets pass, and
-   - `release` publishes `<tag>-offline`.
+Do **not** run `git commit`, `git push`, or `gh workflow run release.yml` (CI runs from the pushed branch, not local uncommitted changes).
 
-If the run fails again, repeat steps 2–4 until the latest release builds cleanly.
+1. Run `git status` and `git diff` to double-check that only the intended patch/workflow changes are present and properly formatted.
+2. Make sure any temporary clones in `/tmp` are cleaned up.
 
-## 5. Report Back (Do Not Close Issues)
+## 5. Report Back (Do Not Commit, Push, or Close Issues)
 
 Provide a concise summary including:
 - Which open issue(s) were addressed (with numbers/titles)
 - What caused the failure and which patch/workflow files changed
-- Confirmation (and URL) of the passing workflow run and published `<tag>-offline` release
-- A reminder that the issue(s) were left open for the user to close manually
+- Confirmation that all patches apply cleanly to `<tag>` locally (and any other verification performed)
+- A reminder that the changes are uncommitted, no push was made, and the issue(s) were left open so the user can commit, push, let/trigger `release.yml` to publish `<tag>-offline`, and close the issue(s) manually
