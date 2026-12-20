@@ -1,7 +1,7 @@
-From 953de16d071f913a56f6849a557bb385bb2b7108 Mon Sep 17 00:00:00 2001
+From 1a52f8e0632068c3cf88d0b62f119fbc614557bb Mon Sep 17 00:00:00 2001
 From: Pavle012 <pavle@example.invalid>
-Date: Sat, 21 Nov 2026 10:04:30 +0000
-Subject: [PATCH 1/2] Ely.by skins for offline accounts (preview and download)
+Date: Sun, 20 Dec 2026 10:50:53 +0100
+Subject: [PATCH] Ely.by skins for offline accounts (preview and download)
 
 Offline accounts keep their skin on Ely.by under the same username.
 Reads use Ely.by's public endpoints; the Skins page gets an Ely.by skins
@@ -297,18 +297,18 @@ index 0000000..9eece97
 +	await invoke('plugin:auth|ely_open_site')
 +}
 diff --git a/apps/app-frontend/src/pages/Skins.vue b/apps/app-frontend/src/pages/Skins.vue
-index 63bc725..f627f8b 100644
+index 2b7e60a..119d89e 100644
 --- a/apps/app-frontend/src/pages/Skins.vue
 +++ b/apps/app-frontend/src/pages/Skins.vue
-@@ -28,6 +28,7 @@ import { computed, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vu
+@@ -34,6 +34,7 @@ import { computed, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vu
  
  import EarsModIcon from '@/assets/skins/ears-mod.png'
  import EditSkinModal from '@/components/ui/skin/EditSkinModal.vue'
 +import ElySkinsModal from '@/components/ui/skin/ElySkinsModal.vue'
+ import { skinMessages } from '@/components/ui/skin/messages'
  import VirtualSkinSectionList from '@/components/ui/skin/VirtualSkinSectionList.vue'
  import { useAppSettings } from '@/composables/use-app-settings.ts'
- import { handleSevereError } from '@/composables/use-error.js'
-@@ -347,6 +348,8 @@ const skinTexture = computedAsync(async () => {
+@@ -355,6 +356,8 @@ const skinTexture = computedAsync(async () => {
  const capeTexture = computed(() => currentCape.value?.texture)
  const skinVariant = computed(() => selectedSkin.value?.variant)
  const skinNametag = computed(() => (appSettings.hideNametagSkinsPage ? undefined : username.value))
@@ -317,9 +317,9 @@ index 63bc725..f627f8b 100644
  const isSkinManagementReadOnly = computed(
  	() =>
  		!!currentUser.value &&
-@@ -1080,6 +1083,16 @@ await loadSkins()
- 		class="hidden"
- 		@change="onAddSkinFileInputChange"
+@@ -960,6 +963,16 @@ await loadSkins()
+ 		@saved="onSkinSaved"
+ 		@deleted="() => loadSkins()"
  	/>
 +	<ElySkinsModal ref="elySkinsModal" :username="username ?? ''" />
 +	<div
@@ -335,7 +335,7 @@ index 63bc725..f627f8b 100644
  		ref="deleteSkinModal"
  		:title="formatMessage(messages.deleteSkinTitle)"
 diff --git a/apps/app/build.rs b/apps/app/build.rs
-index 24028c5..a0b18e4 100644
+index b074a1e..68d34ba 100644
 --- a/apps/app/build.rs
 +++ b/apps/app/build.rs
 @@ -15,6 +15,10 @@ fn main() {
@@ -350,10 +350,10 @@ index 24028c5..a0b18e4 100644
                          "get_default_user",
                          "set_default_user",
 diff --git a/apps/app/src/api/auth.rs b/apps/app/src/api/auth.rs
-index c0de9a1..843bff4 100644
+index 3169489..7a37932 100644
 --- a/apps/app/src/api/auth.rs
 +++ b/apps/app/src/api/auth.rs
-@@ -11,6 +11,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
+@@ -13,6 +13,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
              check_reachable,
              login,
              add_offline_user,
@@ -584,5 +584,5 @@ index 90b0f62..998045a 100644
  pub mod install;
  pub mod instance;
 -- 
-2.43.0
+2.53.0
 

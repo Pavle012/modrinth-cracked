@@ -1,25 +1,51 @@
-From e3e7af597509ff14d6a9d0df9ac89899d73b99d5 Mon Sep 17 00:00:00 2001
+From 3369f093bf2d0741863bcfe14d67f03cb867cbe3 Mon Sep 17 00:00:00 2001
 From: Pavle012 <pavle@example.invalid>
-Date: Sun, 22 Nov 2026 14:26:00 +0000
-Subject: [PATCH 2/2] Allow Fabric mods on (Neo)Forge instances with Sinytra
+Date: Sun, 20 Dec 2026 10:51:41 +0100
+Subject: [PATCH] Allow Fabric mods on (Neo)Forge instances with Sinytra
  Connector
 
 When Sinytra Connector is installed on a Forge or NeoForge instance, Fabric
 mods count as compatible when browsing and installing, as a fallback after
 the instance's own loader. The resolver now treats the loader list as an
 order of preference, and Fabric API is not added as a dependency (Forgified
-Fabric API provides it).
+Fabric API handles that instead).
 ---
+ .../browse/use-instance-browse-target.ts      |   8 ++
  apps/app-frontend/src/helpers/sinytra.ts      |  49 +++++++++
  apps/app-frontend/src/pages/project/Index.vue |   3 +
- .../platform/adapters/browse/browse-page.vue  |   5 +
  .../src/providers/content-install.ts          |  22 +++-
  .../commands/apply_content_install.rs         |  46 +++++++-
  .../src/install/mod.rs                        |  39 +++++--
  .../tests/install.rs                          | 104 ++++++++++++++++++
- 7 files changed, 250 insertions(+), 18 deletions(-)
+ 7 files changed, 253 insertions(+), 18 deletions(-)
  create mode 100644 apps/app-frontend/src/helpers/sinytra.ts
 
+diff --git a/apps/app-frontend/src/features/browse/use-instance-browse-target.ts b/apps/app-frontend/src/features/browse/use-instance-browse-target.ts
+index c994236..a3a399a 100644
+--- a/apps/app-frontend/src/features/browse/use-instance-browse-target.ts
++++ b/apps/app-frontend/src/features/browse/use-instance-browse-target.ts
+@@ -13,6 +13,7 @@ import {
+ } from '@/features/instances/queries'
+ import { useAppSettingsPatch } from '@/features/settings/use-app-settings-patch'
+ import { getInstanceIconUrl } from '@/helpers/instance'
++import { connectorExtraLoaders } from '@/helpers/sinytra'
+ 
+ import { installedProjectIdsQueryOptions, settleQuery } from './queries'
+ 
+@@ -152,6 +153,13 @@ export function useInstanceBrowseTarget({
+ 			}
+ 			if (type === 'mod' && MOD_LOADERS.includes(current.loader)) {
+ 				filters.push({ type: 'mod_loader', option: current.loader })
++				// Sinytra Connector lets Fabric mods run on (Neo)Forge
++				for (const extraLoader of connectorExtraLoaders(
++					current.loader,
++					installedIdsQuery.data.value,
++				)) {
++					filters.push({ type: 'mod_loader', option: extraLoader })
++				}
+ 			}
+ 			if (isVanillaShader) filters.push({ type: 'shader_loader', option: 'vanilla' })
+ 			if (isServerInstance.value) filters.push({ type: 'environment', option: 'client' })
 diff --git a/apps/app-frontend/src/helpers/sinytra.ts b/apps/app-frontend/src/helpers/sinytra.ts
 new file mode 100644
 index 0000000..629dcf5
@@ -76,18 +102,18 @@ index 0000000..629dcf5
 +	}
 +}
 diff --git a/apps/app-frontend/src/pages/project/Index.vue b/apps/app-frontend/src/pages/project/Index.vue
-index 53adf30..7de5c47 100644
+index 2a03501..0008a72 100644
 --- a/apps/app-frontend/src/pages/project/Index.vue
 +++ b/apps/app-frontend/src/pages/project/Index.vue
-@@ -319,6 +319,7 @@ import {
+@@ -341,6 +341,7 @@ import {
  } from '@/helpers/instance'
  import { get_loader_versions as getLoaderManifest } from '@/helpers/metadata'
  import { get_by_instance_id } from '@/helpers/process'
 +import { connectorExtraLoadersFromFiles } from '@/helpers/sinytra'
  import { get_categories, get_game_versions, get_loaders } from '@/helpers/tags'
- import { getServerAddress } from '@/helpers/worlds'
- import { useServerInstallContent } from '@/platform/adapters/browse/server-install-content'
-@@ -474,6 +475,8 @@ const instanceFilters = computed(() => {
+ import { injectContentInstall } from '@/providers/content-install'
+ import { injectServerInstall } from '@/providers/server-install'
+@@ -499,6 +500,8 @@ const instanceFilters = computed(() => {
  	if (data.value.project_type === 'mod') {
  		if (instance.value.loader !== 'vanilla') {
  			loaders.push(instance.value.loader)
@@ -96,42 +122,19 @@ index 53adf30..7de5c47 100644
  		}
  		if (instance.value.loader === 'vanilla' || data.value.loaders.includes('datapack')) {
  			loaders.push('datapack')
-diff --git a/apps/app-frontend/src/platform/adapters/browse/browse-page.vue b/apps/app-frontend/src/platform/adapters/browse/browse-page.vue
-index c6de02d..39853dc 100644
---- a/apps/app-frontend/src/platform/adapters/browse/browse-page.vue
-+++ b/apps/app-frontend/src/platform/adapters/browse/browse-page.vue
-@@ -57,6 +57,7 @@ import {
- 	list as listInstances,
- } from '@/helpers/instance'
- import { get_loader_versions as getLoaderManifest } from '@/helpers/metadata'
-+import { connectorExtraLoaders } from '@/helpers/sinytra'
- import { get as getSettings, set as setSettings } from '@/helpers/settings.ts'
- import { get_categories, get_game_versions, get_loaders } from '@/helpers/tags'
- import { get_instance_worlds } from '@/helpers/worlds'
-@@ -432,6 +433,10 @@ const instanceFilters = computed(() => {
- 
- 		if (platform && projectType.value === 'mod' && supportedModLoaders.includes(platform)) {
- 			filters.push({ type: 'mod_loader', option: platform })
-+			// Sinytra Connector lets Fabric mods run on (Neo)Forge
-+			for (const extraLoader of connectorExtraLoaders(platform, installedProjectIds.value)) {
-+				filters.push({ type: 'mod_loader', option: extraLoader })
-+			}
- 		}
- 		if (isVanillaShader) {
- 			filters.push({ type: 'shader_loader', option: 'vanilla' })
 diff --git a/apps/app-frontend/src/providers/content-install.ts b/apps/app-frontend/src/providers/content-install.ts
-index 7978b2d..8c3123c 100644
+index acc992a..a175dc4 100644
 --- a/apps/app-frontend/src/providers/content-install.ts
 +++ b/apps/app-frontend/src/providers/content-install.ts
-@@ -40,6 +40,7 @@ import {
+@@ -39,6 +39,7 @@ import {
  	remove_project,
  	type ResolveContentPlan,
  } from '@/helpers/instance'
-+import { connectorExtraLoadersFromFiles, getConnectorExtraLoaders } from '@/helpers/sinytra'
++import { getConnectorExtraLoaders } from '@/helpers/sinytra'
  import { get_game_versions } from '@/helpers/tags'
  import type { GameInstance, InstanceLoader } from '@/helpers/types'
  import type { AppEvents } from '@/providers/app-events'
-@@ -90,11 +91,14 @@ function isVersionCompatible(
+@@ -89,11 +90,14 @@ function isVersionCompatible(
  	version: Labrinth.Versions.v2.Version,
  	project: Labrinth.Projects.v2.Project,
  	instance: Pick<GameInstance, 'game_version' | 'loader'>,
@@ -147,7 +150,7 @@ index 7978b2d..8c3123c 100644
  			: true)
  	)
  }
-@@ -103,6 +107,7 @@ function findPreferredVersion(
+@@ -102,6 +106,7 @@ function findPreferredVersion(
  	versions: Labrinth.Versions.v2.Version[],
  	project: Labrinth.Projects.v2.Project,
  	instance: Pick<GameInstance, 'game_version' | 'loader' | 'update_channel'>,
@@ -155,7 +158,7 @@ index 7978b2d..8c3123c 100644
  ) {
  	const projectType = project.project_type ?? 'mod'
  
-@@ -116,7 +121,7 @@ function findPreferredVersion(
+@@ -115,7 +120,7 @@ function findPreferredVersion(
  			instance.update_channel,
  		) ??
  		newestVersionForChannel(
@@ -164,7 +167,7 @@ index 7978b2d..8c3123c 100644
  			instance.update_channel,
  		)
  	)
-@@ -663,7 +668,13 @@ export function createContentInstall(opts: {
+@@ -672,7 +677,13 @@ export function createContentInstall(opts: {
  			return
  		}
  
@@ -179,22 +182,27 @@ index 7978b2d..8c3123c 100644
  		if (!version) {
  			if (currentVersions.length > 0 && incompatibilityWarningModalRef) {
  				const onIncompatibleInstall = (versionId?: string) => {
-@@ -953,12 +964,13 @@ export function createContentInstall(opts: {
+@@ -991,9 +1002,10 @@ export function createContentInstall(opts: {
  				(a, b) => dayjs(b.date_published).valueOf() - dayjs(a.date_published).valueOf(),
  			)
  
-+			const extraLoaders = connectorExtraLoadersFromFiles(instance.loader, instanceProjects)
++			const extraLoaders = await getConnectorExtraLoaders(instance.id, instance.loader)
  			let version = versionId
  				? projectVersions.find((v) => v.id === versionId)
 -				: findPreferredVersion(projectVersions, project, instance)
 +				: findPreferredVersion(projectVersions, project, instance, extraLoaders)
  			if (!version) version = projectVersions[0]
  
--			if (isVersionCompatible(version, project, instance)) {
-+			if (isVersionCompatible(version, project, instance, extraLoaders)) {
- 				for (const [path, file] of Object.entries(instanceProjects)) {
- 					if (file.metadata?.project_id === project.id) {
- 						await remove_project(instance.id, path)
+ 			if (hints?.chooseVersion) {
+@@ -1006,7 +1018,7 @@ export function createContentInstall(opts: {
+ 					'install',
+ 					hints.onInstallStart,
+ 				)
+-			} else if (isVersionCompatible(version, project, instance)) {
++			} else if (isVersionCompatible(version, project, instance, extraLoaders)) {
+ 				const installedProjectIds = await installWithDependencies(instance.id, project, version)
+ 				callback(installedProjectIds ? version.id : undefined, installedProjectIds ?? undefined)
+ 			} else {
 diff --git a/packages/app-lib/src/state/instances/commands/apply_content_install.rs b/packages/app-lib/src/state/instances/commands/apply_content_install.rs
 index 63070c1..14b37bd 100644
 --- a/packages/app-lib/src/state/instances/commands/apply_content_install.rs
@@ -453,5 +461,5 @@ index cd2e803..6b6960a 100644
 +    }
  }
 -- 
-2.43.0
+2.53.0
 
