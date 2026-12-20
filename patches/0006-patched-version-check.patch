@@ -1,17 +1,18 @@
-From 83bf7b1e0f5858980c3fa96a68e20fd326b1f557 Mon Sep 17 00:00:00 2001
+From 4c061c5ae4d623f9185e56d72d39223b2e7c02b6 Mon Sep 17 00:00:00 2001
 From: Pavle012 <pavle@example.invalid>
-Date: Sat, 5 Dec 2026 17:49:23 +0100
+Date: Sun, 20 Dec 2026 11:57:27 +0100
 Subject: [PATCH] Check for patched launcher releases
 
 ---
- apps/app-frontend/src/App.vue | 95 ++++++++++++++++++++++++++---------
- 1 file changed, 72 insertions(+), 23 deletions(-)
+ apps/app-frontend/src/App.vue      | 104 ++++++++++++++++++++++-------
+ apps/app/capabilities/plugins.json |   3 +
+ 2 files changed, 84 insertions(+), 23 deletions(-)
 
 diff --git a/apps/app-frontend/src/App.vue b/apps/app-frontend/src/App.vue
-index 653a013..9e2bf34 100644
+index 1c334f2..87a3691 100644
 --- a/apps/app-frontend/src/App.vue
 +++ b/apps/app-frontend/src/App.vue
-@@ -1596,6 +1596,19 @@ const updatePopupMessages = defineMessages({
+@@ -1617,6 +1617,19 @@ const updatePopupMessages = defineMessages({
  		id: 'app.update-popup.title',
  		defaultMessage: 'Update available',
  	},
@@ -31,12 +32,17 @@ index 653a013..9e2bf34 100644
  	downloadComplete: {
  		id: 'app.update-popup.download-complete',
  		defaultMessage: 'Download complete',
-@@ -1730,14 +1743,13 @@ function showDelayedUpdatePopup() {
+@@ -1750,15 +1763,18 @@ function showDelayedUpdatePopup() {
+ 	markAppUpdatePopupShown(update.version, stage)
  }
  
++let patchedUpdateInterval = null
++
  async function checkUpdates() {
 +	checkPatchedUpdates()
-+	setInterval(checkPatchedUpdates, 5 /* min */ * 60 /* sec */ * 1000)
++	if (!patchedUpdateInterval) {
++		patchedUpdateInterval = setInterval(checkPatchedUpdates, 5 /* min */ * 60 /* sec */ * 1000)
++	}
 +
  	if (!(await areUpdatesEnabled())) {
  		console.log('Skipping update check as updates are disabled in this build or environment')
@@ -49,7 +55,7 @@ index 653a013..9e2bf34 100644
  		return
  	}
  
-@@ -1786,31 +1798,68 @@ async function checkUpdates() {
+@@ -1807,31 +1823,73 @@ async function checkUpdates() {
  	)
  }
  
@@ -80,7 +86,12 @@ index 653a013..9e2bf34 100644
 -			fetch('https://launcher-files.modrinth.com/updates.json'),
 +			tauriFetch(
 +				'https://api.github.com/repos/Pavle012/modrinth-cracked/releases/latest',
-+				{ headers: { Accept: 'application/vnd.github+json' } },
++				{
++					headers: {
++						Accept: 'application/vnd.github+json',
++						'User-Agent': 'modrinth-cracked-launcher',
++					},
++				},
 +			),
  			getVersion(),
  		])
@@ -137,6 +148,20 @@ index 653a013..9e2bf34 100644
  	}
  }
  
+diff --git a/apps/app/capabilities/plugins.json b/apps/app/capabilities/plugins.json
+index 0c4acc3..11b5e9a 100644
+--- a/apps/app/capabilities/plugins.json
++++ b/apps/app/capabilities/plugins.json
+@@ -43,6 +43,9 @@
+ 				{
+ 					"url": "https://api.purpurmc.org/*"
+ 				},
++				{
++					"url": "https://api.github.com/*"
++				},
+ 				{
+ 					"url": "http://localhost:8000/*"
+ 				},
 -- 
 2.53.0
 
