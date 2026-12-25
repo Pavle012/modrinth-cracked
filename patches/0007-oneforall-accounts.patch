@@ -1,0 +1,2525 @@
+From c0fd775d08cb7b286345d13aa37a81af5790f11d Mon Sep 17 00:00:00 2001
+From: Pavle012 <pavle.tomic.32300@gmail.com>
+Date: Fri, 25 Dec 2026 18:44:28 +0100
+Subject: [PATCH] Add OneForAll (Drasl) account support
+
+---
+ .../ui/skin/OneForAllSkinsModal.vue           |  241 ++++
+ .../minecraft-accounts/accounts-card.vue      |  292 +++-
+ apps/app-frontend/src/helpers/auth.js         |   44 +
+ apps/app-frontend/src/pages/Skins.vue         |   21 +-
+ apps/app/build.rs                             |   11 +
+ apps/app/src/api/auth.rs                      |  107 ++
+ packages/app-lib/src/api/instance/run.rs      |    1 +
+ packages/app-lib/src/api/minecraft_auth.rs    |  196 +++
+ packages/app-lib/src/launcher/mod.rs          |   22 +-
+ packages/app-lib/src/state/minecraft_auth.rs  |   47 +-
+ packages/app-lib/src/util/mod.rs              |    1 +
+ .../app-lib/src/util/oneforall_account.rs     | 1256 +++++++++++++++++
+ 12 files changed, 2228 insertions(+), 11 deletions(-)
+ create mode 100644 apps/app-frontend/src/components/ui/skin/OneForAllSkinsModal.vue
+ create mode 100644 packages/app-lib/src/util/oneforall_account.rs
+
+diff --git a/apps/app-frontend/src/components/ui/skin/OneForAllSkinsModal.vue b/apps/app-frontend/src/components/ui/skin/OneForAllSkinsModal.vue
+new file mode 100644
+index 0000000..e1c2de8
+--- /dev/null
++++ b/apps/app-frontend/src/components/ui/skin/OneForAllSkinsModal.vue
+@@ -0,0 +1,241 @@
++<template>
++	<NewModal ref="modal" header="OneForAll skins & capes" max-width="760px">
++		<div class="flex flex-col gap-6 md:flex-row">
++			<div class="h-[22rem] w-[14rem] min-w-[14rem] flex-shrink-0 md:self-center">
++				<SkinPreviewRenderer
++					v-if="appearance?.skin_data_url"
++					:variant="appearance.slim ? 'SLIM' : 'CLASSIC'"
++					:texture-src="appearance.skin_data_url"
++					:cape-src="appearance.cape_data_url ?? undefined"
++					framing="modal"
++					:initial-rotation="Math.PI / 8"
++					class="h-full w-full"
++				/>
++				<div v-else class="flex h-full w-full items-center justify-center text-secondary">
++					<SpinnerIcon v-if="loading" class="animate-spin" />
++					<span v-else>No skin loaded</span>
++				</div>
++			</div>
++
++			<div class="flex w-full min-w-56 flex-col gap-4">
++				<p v-if="errorMsg" class="m-0 text-sm text-red">{{ errorMsg }}</p>
++
++				<section class="flex flex-col gap-2">
++					<h4 class="m-0 text-sm font-semibold text-contrast">Skin</h4>
++					<div class="flex flex-wrap items-center gap-2">
++						<input
++							ref="fileInput"
++							type="file"
++							accept="image/png"
++							class="hidden"
++							@change="onFileSelected"
++						/>
++						<Button :disabled="busy" @click="fileInput?.click()">
++							<UploadIcon /> Upload PNG
++						</Button>
++						<Button
++							:disabled="busy"
++							:type="uploadSlim ? 'colored' : 'outlined'"
++							:color="uploadSlim ? 'brand' : 'default'"
++							@click="uploadSlim = !uploadSlim"
++						>
++							Model: {{ uploadSlim ? 'Slim' : 'Classic' }}
++						</Button>
++						<Button :disabled="busy || !appearance?.has_skin" @click="resetSkin()">
++							Reset skin
++						</Button>
++						<Button :disabled="loading || busy" @click="load()">Refresh</Button>
++					</div>
++				</section>
++
++				<section v-if="appearance?.capes" class="flex flex-col gap-2">
++					<h4 class="m-0 text-sm font-semibold text-contrast">Capes</h4>
++					<div class="flex max-h-40 flex-wrap gap-2 overflow-y-auto">
++						<Button
++							:disabled="busy"
++							:type="!appearance.capes.active ? 'colored' : 'outlined'"
++							:color="!appearance.capes.active ? 'brand' : 'default'"
++							@click="selectCape(null)"
++						>
++							None
++						</Button>
++						<Button
++							v-for="preset in appearance.capes.presets"
++							:key="preset.id"
++							:disabled="busy"
++							:type="appearance.capes.active === preset.id ? 'colored' : 'outlined'"
++							:color="appearance.capes.active === preset.id ? 'brand' : 'default'"
++							@click="selectCape(preset.id)"
++						>
++							{{ preset.name }}
++						</Button>
++					</div>
++				</section>
++
++				<section class="flex flex-col gap-2">
++					<h4 class="m-0 text-sm font-semibold text-contrast">Rename account</h4>
++					<div class="flex items-center gap-2">
++						<Input
++							v-model="renameInput"
++							:maxlength="16"
++							autocomplete="off"
++							placeholder="New username"
++							@keydown.enter="renameValid && rename()"
++						/>
++						<Button :disabled="!renameValid || busy" :loading="busy" @click="rename()">
++							Rename
++						</Button>
++					</div>
++					<p v-if="renameInput.length > 0 && !renameValid" class="m-0 text-xs text-red">
++						Use 3-16 characters: letters, numbers and underscores.
++					</p>
++				</section>
++			</div>
++		</div>
++
++		<template #actions>
++			<div class="flex justify-end gap-2">
++				<Button @click="modal?.hide()">Close</Button>
++			</div>
++		</template>
++	</NewModal>
++</template>
++
++<script setup lang="ts">
++import { SpinnerIcon, UploadIcon } from '@modrinth/assets'
++import { Button, Input, injectNotificationManager, NewModal, SkinPreviewRenderer } from '@modrinth/ui'
++import { computed, ref, useTemplateRef } from 'vue'
++
++import {
++	oneforall_get_appearance,
++	oneforall_rename_account,
++	oneforall_reset_skin,
++	oneforall_select_cape,
++	oneforall_upload_skin,
++} from '@/helpers/auth'
++
++const props = defineProps<{
++	profileId: string
++	username: string
++}>()
++
++const emit = defineEmits<{
++	renamed: []
++}>()
++
++const { addNotification, handleError } = injectNotificationManager()
++const modal = useTemplateRef<InstanceType<typeof NewModal>>('modal')
++const fileInput = useTemplateRef<HTMLInputElement>('fileInput')
++
++type CapePresets = {
++	presets: { id: string; name: string }[]
++	active: string | null
++}
++
++type Appearance = {
++	skin_data_url: string | null
++	has_skin: boolean
++	slim: boolean
++	cape_data_url: string | null
++	has_cape: boolean
++	capes: CapePresets | null
++}
++
++const loading = ref(false)
++const busy = ref(false)
++const errorMsg = ref('')
++const appearance = ref<Appearance | null>(null)
++const uploadSlim = ref(false)
++const renameInput = ref('')
++const renameValid = computed(
++	() =>
++		/^[A-Za-z0-9_]{3,16}$/.test(renameInput.value.trim()) &&
++		renameInput.value.trim() !== props.username,
++)
++
++async function load() {
++	if (!props.profileId) return
++	loading.value = true
++	errorMsg.value = ''
++	try {
++		const data = await oneforall_get_appearance(props.profileId)
++		appearance.value = data
++		uploadSlim.value = data.slim
++	} catch (error) {
++		errorMsg.value = error instanceof Error ? error.message : String(error)
++	} finally {
++		loading.value = false
++	}
++}
++
++async function onFileSelected(event: Event) {
++	const input = event.target as HTMLInputElement
++	const file = input.files?.[0]
++	input.value = ''
++	if (!file) return
++	busy.value = true
++	errorMsg.value = ''
++	try {
++		const bytes = Array.from(new Uint8Array(await file.arrayBuffer()))
++		await oneforall_upload_skin(props.profileId, bytes, uploadSlim.value)
++		addNotification({ type: 'success', title: 'Skin updated', text: file.name })
++		await load()
++	} catch (error) {
++		handleError(error as Error)
++	} finally {
++		busy.value = false
++	}
++}
++
++async function resetSkin() {
++	busy.value = true
++	try {
++		await oneforall_reset_skin(props.profileId)
++		addNotification({ type: 'success', title: 'Skin reset', text: 'Default skin restored.' })
++		await load()
++	} catch (error) {
++		handleError(error as Error)
++	} finally {
++		busy.value = false
++	}
++}
++
++async function selectCape(capeId: string | null) {
++	busy.value = true
++	try {
++		await oneforall_select_cape(props.profileId, capeId)
++		await load()
++	} catch (error) {
++		handleError(error as Error)
++	} finally {
++		busy.value = false
++	}
++}
++
++async function rename() {
++	if (!renameValid.value || busy.value) return
++	busy.value = true
++	try {
++		await oneforall_rename_account(props.profileId, renameInput.value.trim())
++		addNotification({
++			type: 'success',
++			title: 'Account renamed',
++			text: `Username updated to ${renameInput.value.trim()}`,
++		})
++		emit('renamed')
++		await load()
++	} catch (error) {
++		handleError(error as Error)
++	} finally {
++		busy.value = false
++	}
++}
++
++function show() {
++	renameInput.value = props.username
++	modal.value?.show()
++	void load()
++}
++
++defineExpose({ show })
++</script>
+diff --git a/apps/app-frontend/src/features/minecraft-accounts/accounts-card.vue b/apps/app-frontend/src/features/minecraft-accounts/accounts-card.vue
+index 3c52f4f..8ed7ff1 100644
+--- a/apps/app-frontend/src/features/minecraft-accounts/accounts-card.vue
++++ b/apps/app-frontend/src/features/minecraft-accounts/accounts-card.vue
+@@ -9,6 +9,10 @@
+ 			<SpinnerIcon v-else class="animate-spin" />
+ 			{{ formatMessage(messages.signInToMinecraft) }}
+ 		</Button>
++		<Button :disabled="loginDisabled" @click="openOneForAllModal()">
++			<LogInIcon />
++			{{ formatMessage(messages.signInWithOneForAll) }}
++		</Button>
+ 		<Button :disabled="loginDisabled" @click="openOfflineModal()">
+ 			<UserIcon />
+ 			{{ formatMessage(messages.addOfflineAccount) }}
+@@ -44,7 +48,13 @@
+ 			<Avatar :src="getAccountAvatarUrl(account)" size="24px" />
+ 			<span class="truncate">{{ account.profile.name }}</span>
+ 			<span
+-				v-if="account.offline"
++				v-if="account.oneforall"
++				class="ml-auto shrink-0 rounded-full bg-brand/20 px-2 py-0.5 text-xs text-brand"
++			>
++				{{ formatMessage(messages.oneForAllBadge) }}
++			</span>
++			<span
++				v-else-if="account.offline"
+ 				class="ml-auto shrink-0 rounded-full bg-surface-5 px-2 py-0.5 text-xs text-secondary"
+ 			>
+ 				{{ formatMessage(messages.offlineBadge) }}
+@@ -52,6 +62,119 @@
+ 		</template>
+ 	</TeleportOverflowMenu>
+ 
++	<NewModal
++		ref="oneForAllModal"
++		:header="formatMessage(messages.signInWithOneForAll)"
++		max-width="480px"
++		@hide="stopOneForAllPolling()"
++	>
++		<div class="flex flex-col gap-4">
++			<div class="flex gap-2">
++				<Button
++					:type="oneForAllMode === 'device' ? 'colored' : 'outlined'"
++					:color="oneForAllMode === 'device' ? 'brand' : 'default'"
++					:disabled="oneForAllBusy"
++					@click="switchOneForAllMode('device')"
++				>
++					Browser login
++				</Button>
++				<Button
++					:type="oneForAllMode === 'token' ? 'colored' : 'outlined'"
++					:color="oneForAllMode === 'token' ? 'brand' : 'default'"
++					:disabled="oneForAllBusy"
++					@click="switchOneForAllMode('token')"
++				>
++					Minecraft token
++				</Button>
++			</div>
++
++			<p v-if="oneForAllError" class="m-0 text-sm text-red">{{ oneForAllError }}</p>
++
++			<template v-if="oneForAllProfiles.length > 1">
++				<p class="m-0 text-primary">Choose a profile to sign in with:</p>
++				<div class="flex flex-col gap-2">
++					<Button
++						v-for="prof in oneForAllProfiles"
++						:key="prof.id"
++						:disabled="oneForAllBusy"
++						@click="finalizeOneForAll(prof.id)"
++					>
++						{{ prof.name }}
++					</Button>
++				</div>
++			</template>
++
++			<template v-else-if="oneForAllMode === 'device'">
++				<p class="m-0 text-primary">
++					Sign in using OneForAll's Drasl authentication server in your browser.
++				</p>
++				<div
++					v-if="oneForAllDevice"
++					class="flex flex-col items-center gap-2 rounded-xl bg-surface-4 p-4 text-center"
++				>
++					<span class="text-xs text-secondary">Approval code</span>
++					<span class="font-mono text-2xl font-bold tracking-widest text-contrast">
++						{{ oneForAllDevice.user_code }}
++					</span>
++					<Button @click="openOneForAllBrowser()">Open approval page</Button>
++					<div class="flex items-center gap-2 text-xs text-secondary">
++						<SpinnerIcon class="animate-spin" />
++						Waiting for approval in browser...
++					</div>
++				</div>
++			</template>
++
++			<template v-else>
++				<p class="m-0 text-primary">
++					Sign in directly with your OneForAll username and Drasl Minecraft token.
++				</p>
++				<Input
++					v-model="oneForAllUsername"
++					autocomplete="off"
++					placeholder="Username"
++					aria-label="OneForAll username"
++				/>
++				<Input
++					v-model="oneForAllToken"
++					type="password"
++					autocomplete="off"
++					placeholder="Drasl Minecraft token"
++					aria-label="Drasl Minecraft token"
++					@keydown.enter="submitOneForAllToken()"
++				/>
++			</template>
++		</div>
++		<template #actions>
++			<div class="flex justify-end gap-2">
++				<Button type="outlined" @click="closeOneForAllModal()">
++					<XIcon aria-hidden="true" />
++					{{ formatMessage(commonMessages.cancelButton) }}
++				</Button>
++				<Button
++					v-if="oneForAllMode === 'device' && !oneForAllDevice && oneForAllProfiles.length === 0"
++					type="colored"
++					color="brand"
++					:loading="oneForAllBusy"
++					@click="startOneForAllDevice()"
++				>
++					<LogInIcon aria-hidden="true" />
++					Start browser login
++				</Button>
++				<Button
++					v-if="oneForAllMode === 'token' && oneForAllProfiles.length === 0"
++					type="colored"
++					color="brand"
++					:disabled="!oneForAllUsername.trim() || !oneForAllToken.trim()"
++					:loading="oneForAllBusy"
++					@click="submitOneForAllToken()"
++				>
++					<LogInIcon aria-hidden="true" />
++					Sign in
++				</Button>
++			</div>
++		</template>
++	</NewModal>
++
+ 	<NewModal ref="offlineModal" :header="formatMessage(messages.addOfflineAccount)" max-width="460px">
+ 		<div class="flex flex-col gap-3">
+ 			<p class="m-0 text-primary">{{ formatMessage(messages.offlineDescription) }}</p>
+@@ -111,6 +234,11 @@ import {
+ 	add_offline_user,
+ 	get_default_user,
+ 	login as login_flow,
++	oneforall_begin_device_login,
++	oneforall_finalize_profile,
++	oneforall_login_with_token,
++	oneforall_open_url,
++	oneforall_poll_device_login,
+ 	remove_user,
+ 	set_default_user,
+ 	users,
+@@ -132,6 +260,7 @@ type MinecraftCredential = {
+ 		name: string
+ 	}
+ 	offline?: boolean
++	oneforall?: boolean
+ }
+ 
+ const STEVE_HEAD = 'https://launcher-files.modrinth.com/assets/steve_head.png'
+@@ -157,6 +286,7 @@ async function updateHeadUrl(skin: Skin | null) {
+ onUnmounted(() => {
+ 	headRequest++
+ 	skinRequest++
++	stopOneForAllPolling()
+ })
+ 
+ async function refreshAccounts() {
+@@ -208,6 +338,7 @@ defineExpose({
+ 	setLoginDisabled,
+ 	login,
+ 	openOfflineModal,
++	openOneForAllModal,
+ 	loginDisabled,
+ })
+ 
+@@ -263,6 +394,13 @@ const menuOptions = computed<ButtonMenuOption[]>(() => [
+ 		disabled: loginDisabled.value,
+ 		action: () => void login(),
+ 	},
++	{
++		id: 'add-oneforall-account',
++		label: formatMessage(messages.signInWithOneForAll),
++		icon: LogInIcon,
++		disabled: loginDisabled.value,
++		action: () => openOneForAllModal(),
++	},
+ 	{
+ 		id: 'add-offline-account',
+ 		label: formatMessage(messages.addOfflineAccount),
+@@ -303,6 +441,150 @@ async function login() {
+ 	loginDisabled.value = false
+ }
+ 
++const oneForAllModal = useTemplateRef<InstanceType<typeof NewModal>>('oneForAllModal')
++const oneForAllMode = ref<'device' | 'token'>('device')
++const oneForAllBusy = ref(false)
++const oneForAllError = ref('')
++const oneForAllUsername = ref('')
++const oneForAllToken = ref('')
++const oneForAllDevice = ref<{
++	api_url: string
++	user_code: string
++	device_code: string
++	verification_url: string
++	expires_in: number
++	interval: number
++} | null>(null)
++const oneForAllPendingResult = ref<{
++	api_url: string
++	access_token: string
++	client_token: string
++	profiles: { id: string; name: string }[]
++	selected: string | null
++} | null>(null)
++const oneForAllProfiles = computed(() => oneForAllPendingResult.value?.profiles ?? [])
++let oneForAllPollCancelled = false
++
++function stopOneForAllPolling() {
++	oneForAllPollCancelled = true
++}
++
++function openOneForAllModal() {
++	stopOneForAllPolling()
++	oneForAllMode.value = 'device'
++	oneForAllError.value = ''
++	oneForAllUsername.value = ''
++	oneForAllToken.value = ''
++	oneForAllDevice.value = null
++	oneForAllPendingResult.value = null
++	oneForAllModal.value?.show()
++}
++
++function closeOneForAllModal() {
++	stopOneForAllPolling()
++	oneForAllModal.value?.hide()
++}
++
++function switchOneForAllMode(mode: 'device' | 'token') {
++	stopOneForAllPolling()
++	oneForAllMode.value = mode
++	oneForAllError.value = ''
++	oneForAllDevice.value = null
++	oneForAllPendingResult.value = null
++}
++
++async function openOneForAllBrowser() {
++	if (!oneForAllDevice.value) return
++	try {
++		await oneforall_open_url(oneForAllDevice.value.verification_url)
++	} catch (error) {
++		handleError(error)
++	}
++}
++
++async function finalizeOneForAll(profileId: string) {
++	if (!oneForAllPendingResult.value) return
++	oneForAllBusy.value = true
++	oneForAllError.value = ''
++	try {
++		const added = await oneforall_finalize_profile(oneForAllPendingResult.value, profileId)
++		closeOneForAllModal()
++		await setAccount(added)
++	} catch (error) {
++		oneForAllError.value = error instanceof Error ? error.message : String(error)
++	} finally {
++		oneForAllBusy.value = false
++	}
++}
++
++async function handleOneForAllLoginResult(result: NonNullable<typeof oneForAllPendingResult.value>) {
++	oneForAllPendingResult.value = result
++	if (result.profiles.length === 1) {
++		await finalizeOneForAll(result.profiles[0].id)
++	}
++}
++
++async function startOneForAllDevice() {
++	stopOneForAllPolling()
++	oneForAllPollCancelled = false
++	oneForAllBusy.value = true
++	oneForAllError.value = ''
++	try {
++		const session = await oneforall_begin_device_login()
++		oneForAllDevice.value = session
++		void oneforall_open_url(session.verification_url).catch(() => {})
++		oneForAllBusy.value = false
++
++		const deadline = Date.now() + session.expires_in * 1000
++		let intervalMs = session.interval * 1000
++		while (!oneForAllPollCancelled && Date.now() < deadline) {
++			await new Promise((resolve) => setTimeout(resolve, intervalMs))
++			if (oneForAllPollCancelled) return
++			const status = await oneforall_poll_device_login(session)
++			if (oneForAllPollCancelled) return
++			if (status.status === 'authorized') {
++				await handleOneForAllLoginResult(status.result)
++				return
++			}
++			if (status.status === 'rate_limited') {
++				intervalMs = status.retry_after_secs * 1000
++			} else if (status.status === 'rejected') {
++				oneForAllError.value = `OneForAll sign-in rejected (HTTP ${status.code}).`
++				oneForAllDevice.value = null
++				return
++			}
++		}
++		if (!oneForAllPollCancelled) {
++			oneForAllError.value = 'OneForAll sign-in expired. Start again.'
++			oneForAllDevice.value = null
++		}
++	} catch (error) {
++		if (!oneForAllPollCancelled) {
++			oneForAllError.value = error instanceof Error ? error.message : String(error)
++			oneForAllDevice.value = null
++		}
++	} finally {
++		oneForAllBusy.value = false
++	}
++}
++
++async function submitOneForAllToken() {
++	if (!oneForAllUsername.value.trim() || !oneForAllToken.value.trim() || oneForAllBusy.value) return
++	oneForAllBusy.value = true
++	oneForAllError.value = ''
++	try {
++		const result = await oneforall_login_with_token(
++			oneForAllUsername.value.trim(),
++			oneForAllToken.value.trim(),
++		)
++		await handleOneForAllLoginResult(result)
++	} catch (error) {
++		oneForAllError.value = error instanceof Error ? error.message : String(error)
++	} finally {
++		oneForAllBusy.value = false
++	}
++}
++
+ const offlineModal = useTemplateRef<InstanceType<typeof NewModal>>('offlineModal')
+ const offlineUsername = ref('')
+ const offlinePending = ref(false)
+@@ -372,6 +654,14 @@ const messages = defineMessages({
+ 		id: 'minecraft-account.add-offline-account',
+ 		defaultMessage: 'Add offline account',
+ 	},
++	signInWithOneForAll: {
++		id: 'minecraft-account.sign-in-oneforall',
++		defaultMessage: 'Sign in with OneForAll',
++	},
++	oneForAllBadge: {
++		id: 'minecraft-account.oneforall-badge',
++		defaultMessage: 'OneForAll',
++	},
+ 	offlineBadge: {
+ 		id: 'minecraft-account.offline-badge',
+ 		defaultMessage: 'Offline',
+diff --git a/apps/app-frontend/src/helpers/auth.js b/apps/app-frontend/src/helpers/auth.js
+index bf702cd..93e71d4 100644
+--- a/apps/app-frontend/src/helpers/auth.js
++++ b/apps/app-frontend/src/helpers/auth.js
+@@ -74,3 +74,47 @@ export async function add_offline_user(username) {
+ export async function users() {
+ 	return await invoke('plugin:auth|get_users')
+ }
++
++export async function oneforall_begin_device_login(apiUrl = null) {
++	return await invoke('plugin:auth|oneforall_begin_device_login', { apiUrl })
++}
++
++export async function oneforall_poll_device_login(session) {
++	return await invoke('plugin:auth|oneforall_poll_device_login', { session })
++}
++
++export async function oneforall_login_with_token(username, token, apiUrl = null) {
++	return await invoke('plugin:auth|oneforall_login_with_token', { apiUrl, username, token })
++}
++
++export async function oneforall_finalize_profile(result, profileId) {
++	return await invoke('plugin:auth|oneforall_finalize_profile', { result, profileId })
++}
++
++export async function oneforall_get_appearance(profileId) {
++	return await invoke('plugin:auth|oneforall_get_appearance', { profileId })
++}
++
++export async function oneforall_get_cape_texture(profileId, preset) {
++	return await invoke('plugin:auth|oneforall_get_cape_texture', { profileId, preset })
++}
++
++export async function oneforall_upload_skin(profileId, pngBytes, slim) {
++	return await invoke('plugin:auth|oneforall_upload_skin', { profileId, pngBytes, slim })
++}
++
++export async function oneforall_reset_skin(profileId) {
++	return await invoke('plugin:auth|oneforall_reset_skin', { profileId })
++}
++
++export async function oneforall_select_cape(profileId, capeId = null) {
++	return await invoke('plugin:auth|oneforall_select_cape', { profileId, capeId })
++}
++
++export async function oneforall_rename_account(profileId, newName) {
++	return await invoke('plugin:auth|oneforall_rename_account', { profileId, newName })
++}
++
++export async function oneforall_open_url(url) {
++	return await invoke('plugin:auth|oneforall_open_url', { url })
++}
+diff --git a/apps/app-frontend/src/pages/Skins.vue b/apps/app-frontend/src/pages/Skins.vue
+index 119d89e..67958b0 100644
+--- a/apps/app-frontend/src/pages/Skins.vue
++++ b/apps/app-frontend/src/pages/Skins.vue
+@@ -35,6 +35,7 @@ import { computed, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vu
+ import EarsModIcon from '@/assets/skins/ears-mod.png'
+ import EditSkinModal from '@/components/ui/skin/EditSkinModal.vue'
+ import ElySkinsModal from '@/components/ui/skin/ElySkinsModal.vue'
++import OneForAllSkinsModal from '@/components/ui/skin/OneForAllSkinsModal.vue'
+ import { skinMessages } from '@/components/ui/skin/messages'
+ import VirtualSkinSectionList from '@/components/ui/skin/VirtualSkinSectionList.vue'
+ import { useAppSettings } from '@/composables/use-app-settings.ts'
+@@ -357,7 +358,10 @@ const capeTexture = computed(() => currentCape.value?.texture)
+ const skinVariant = computed(() => selectedSkin.value?.variant)
+ const skinNametag = computed(() => (appSettings.hideNametagSkinsPage ? undefined : username.value))
+ const elySkinsModal = useTemplateRef<InstanceType<typeof ElySkinsModal>>('elySkinsModal')
++const oneForAllSkinsModal =
++	useTemplateRef<InstanceType<typeof OneForAllSkinsModal>>('oneForAllSkinsModal')
+ const isOfflineAccount = computed(() => !!currentUser.value?.offline)
++const isOneForAllAccount = computed(() => !!currentUser.value?.oneforall)
+ const isSkinManagementReadOnly = computed(
+ 	() =>
+ 		!!currentUser.value &&
+@@ -964,8 +968,23 @@ await loadSkins()
+ 		@deleted="() => loadSkins()"
+ 	/>
+ 	<ElySkinsModal ref="elySkinsModal" :username="username ?? ''" />
++	<OneForAllSkinsModal
++		ref="oneForAllSkinsModal"
++		:profile-id="currentUser?.profile?.id ?? ''"
++		:username="username ?? ''"
++		@renamed="() => loadCurrentUser()"
++	/>
++	<div
++		v-if="isOneForAllAccount"
++		class="mx-4 mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-surface-4 p-4"
++	>
++		<p class="m-0 text-primary">
++			This is a OneForAll account. Manage its skin, capes and username on OneForAll.
++		</p>
++		<Button color="brand" @click="oneForAllSkinsModal?.show()">OneForAll skins</Button>
++	</div>
+ 	<div
+-		v-if="isOfflineAccount"
++		v-else-if="isOfflineAccount"
+ 		class="mx-4 mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-surface-4 p-4"
+ 	>
+ 		<p class="m-0 text-primary">
+diff --git a/apps/app/build.rs b/apps/app/build.rs
+index ba0979c..f14ed21 100644
+--- a/apps/app/build.rs
++++ b/apps/app/build.rs
+@@ -15,6 +15,17 @@ fn main() {
+                         "check_reachable",
+                         "login",
+                         "add_offline_user",
++                        "oneforall_begin_device_login",
++                        "oneforall_poll_device_login",
++                        "oneforall_login_with_token",
++                        "oneforall_finalize_profile",
++                        "oneforall_get_appearance",
++                        "oneforall_get_cape_texture",
++                        "oneforall_upload_skin",
++                        "oneforall_reset_skin",
++                        "oneforall_select_cape",
++                        "oneforall_rename_account",
++                        "oneforall_open_url",
+                         "ely_skin_catalogue",
+                         "ely_texture",
+                         "ely_download_skin",
+diff --git a/apps/app/src/api/auth.rs b/apps/app/src/api/auth.rs
+index 7a37932..b9f6ba5 100644
+--- a/apps/app/src/api/auth.rs
++++ b/apps/app/src/api/auth.rs
+@@ -13,6 +13,17 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
+             check_reachable,
+             login,
+             add_offline_user,
++            oneforall_begin_device_login,
++            oneforall_poll_device_login,
++            oneforall_login_with_token,
++            oneforall_finalize_profile,
++            oneforall_get_appearance,
++            oneforall_get_cape_texture,
++            oneforall_upload_skin,
++            oneforall_reset_skin,
++            oneforall_select_cape,
++            oneforall_rename_account,
++            oneforall_open_url,
+             crate::api::ely_skins::ely_skin_catalogue,
+             crate::api::ely_skins::ely_texture,
+             crate::api::ely_skins::ely_download_skin,
+@@ -170,6 +181,102 @@ pub async fn add_offline_user(username: String) -> Result<Credentials> {
+     Ok(minecraft_auth::add_offline_user(&username).await?)
+ }
+ 
++#[tauri::command]
++pub async fn oneforall_begin_device_login(
++    api_url: Option<String>,
++) -> Result<theseus::util::oneforall_account::OneForAllDeviceSession> {
++    Ok(minecraft_auth::oneforall_begin_device_login(api_url).await?)
++}
++
++#[tauri::command]
++pub async fn oneforall_poll_device_login(
++    session: theseus::util::oneforall_account::OneForAllDeviceSession,
++) -> Result<theseus::util::oneforall_account::OneForAllPollStatus> {
++    Ok(minecraft_auth::oneforall_poll_device_login(session).await?)
++}
++
++#[tauri::command]
++pub async fn oneforall_login_with_token(
++    api_url: Option<String>,
++    username: String,
++    token: String,
++) -> Result<theseus::util::oneforall_account::OneForAllLoginResult> {
++    Ok(minecraft_auth::oneforall_login_with_token(api_url, username, token).await?)
++}
++
++#[tauri::command]
++pub async fn oneforall_finalize_profile(
++    result: theseus::util::oneforall_account::OneForAllLoginResult,
++    profile_id: uuid::Uuid,
++) -> Result<Credentials> {
++    Ok(minecraft_auth::oneforall_finalize_profile(result, profile_id).await?)
++}
++
++#[tauri::command]
++pub async fn oneforall_get_appearance(
++    profile_id: uuid::Uuid,
++) -> Result<theseus::util::oneforall_account::OneForAllAppearance> {
++    Ok(minecraft_auth::oneforall_get_appearance(profile_id).await?)
++}
++
++#[tauri::command]
++pub async fn oneforall_get_cape_texture(
++    profile_id: uuid::Uuid,
++    preset: String,
++) -> Result<String> {
++    Ok(minecraft_auth::oneforall_get_cape_texture(profile_id, preset).await?)
++}
++
++#[tauri::command]
++pub async fn oneforall_upload_skin(
++    profile_id: uuid::Uuid,
++    png_bytes: Vec<u8>,
++    slim: bool,
++) -> Result<()> {
++    Ok(minecraft_auth::oneforall_upload_skin(profile_id, png_bytes, slim).await?)
++}
++
++#[tauri::command]
++pub async fn oneforall_reset_skin(profile_id: uuid::Uuid) -> Result<()> {
++    Ok(minecraft_auth::oneforall_reset_skin(profile_id).await?)
++}
++
++#[tauri::command]
++pub async fn oneforall_select_cape(
++    profile_id: uuid::Uuid,
++    cape_id: Option<String>,
++) -> Result<()> {
++    Ok(minecraft_auth::oneforall_select_cape(profile_id, cape_id).await?)
++}
++
++#[tauri::command]
++pub async fn oneforall_rename_account(
++    profile_id: uuid::Uuid,
++    new_name: String,
++) -> Result<Credentials> {
++    Ok(minecraft_auth::oneforall_rename_account(profile_id, new_name).await?)
++}
++
++#[tauri::command]
++pub async fn oneforall_open_url<R: Runtime>(
++    app: tauri::AppHandle<R>,
++    url: String,
++) -> Result<()> {
++    use tauri_plugin_opener::OpenerExt;
++    let parsed = url::Url::parse(&url)
++        .map_err(|e| anyhow::anyhow!("Invalid URL: {e}"))?;
++    let loopback = matches!(
++        parsed.host_str(),
++        Some("localhost" | "127.0.0.1" | "[::1]")
++    );
++    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
++        return Err(anyhow::anyhow!("Refusing to open non-HTTPS URL").into());
++    }
++    app.opener()
++        .open_url(parsed.as_str(), None::<&str>)
++        .map_err(|e| anyhow::anyhow!("Could not open browser: {e}").into())
++}
++
+ #[tauri::command]
+ pub async fn remove_user(user: uuid::Uuid) -> Result<()> {
+     Ok(minecraft_auth::remove_user(user).await?)
+diff --git a/packages/app-lib/src/api/instance/run.rs b/packages/app-lib/src/api/instance/run.rs
+index e7f0566..b2549ac 100644
+--- a/packages/app-lib/src/api/instance/run.rs
++++ b/packages/app-lib/src/api/instance/run.rs
+@@ -229,6 +229,7 @@ async fn run_credentials(
+     }
+ 
+     if !credentials.is_offline_account()
++        && !credentials.is_oneforall_account()
+         && let Some(project_id) = server_play_project_id(&context.link)
+         && !project_id.trim().is_empty()
+     {
+diff --git a/packages/app-lib/src/api/minecraft_auth.rs b/packages/app-lib/src/api/minecraft_auth.rs
+index 21cb2ce..41d670f 100644
+--- a/packages/app-lib/src/api/minecraft_auth.rs
++++ b/packages/app-lib/src/api/minecraft_auth.rs
+@@ -71,6 +71,195 @@ pub async fn add_offline_user(username: &str) -> crate::Result<Credentials> {
+     Ok(credentials)
+ }
+ 
++async fn load_fresh_oneforall_record(
++    state: &State,
++    profile_id: uuid::Uuid,
++) -> crate::Result<crate::util::oneforall_account::OneForAllAccountRecord> {
++    use crate::util::oneforall_account::{
++        OneForAllError, load_record, refresh_session, upsert_record,
++    };
++
++    let mut record = load_record(&state.directories, profile_id)
++        .await
++        .ok_or_else(|| {
++            crate::ErrorKind::InputError(
++                "OneForAll session not found; please sign in again".to_string(),
++            )
++        })?;
++    if record.signed_out || record.access_token.is_empty() {
++        anyhow::bail!(crate::ErrorKind::InputError(
++            "OneForAll session signed out; please sign in again".to_string()
++        ));
++    }
++    if record.expires <= chrono::Utc::now() + chrono::Duration::minutes(5) {
++        match refresh_session(profile_id, &record).await {
++            Ok(refreshed) => {
++                upsert_record(&state.directories, profile_id, refreshed.clone())
++                    .await
++                    .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()))?;
++                record = refreshed;
++            }
++            Err(OneForAllError::InvalidSession) => {
++                record.signed_out = true;
++                record.access_token.clear();
++                let _ = upsert_record(&state.directories, profile_id, record).await;
++                anyhow::bail!(crate::ErrorKind::InputError(
++                    "OneForAll rejected the saved session token. Please sign in again."
++                        .to_string()
++                ));
++            }
++            Err(err) => {
++                anyhow::bail!(crate::ErrorKind::LauncherError(err.to_string()));
++            }
++        }
++    }
++    Ok(record)
++}
++
++pub async fn oneforall_begin_device_login(
++    api_url: Option<String>,
++) -> crate::Result<crate::util::oneforall_account::OneForAllDeviceSession> {
++    let url = api_url
++        .as_deref()
++        .filter(|s| !s.trim().is_empty())
++        .unwrap_or(crate::util::oneforall_account::DEFAULT_AUTH_URL);
++    crate::util::oneforall_account::begin_device_login(url)
++        .await
++        .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()).into())
++}
++
++pub async fn oneforall_poll_device_login(
++    session: crate::util::oneforall_account::OneForAllDeviceSession,
++) -> crate::Result<crate::util::oneforall_account::OneForAllPollStatus> {
++    crate::util::oneforall_account::poll_device_login_once(&session)
++        .await
++        .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()).into())
++}
++
++pub async fn oneforall_login_with_token(
++    api_url: Option<String>,
++    username: String,
++    token: String,
++) -> crate::Result<crate::util::oneforall_account::OneForAllLoginResult> {
++    let url = api_url
++        .as_deref()
++        .filter(|s| !s.trim().is_empty())
++        .unwrap_or(crate::util::oneforall_account::DEFAULT_AUTH_URL);
++    crate::util::oneforall_account::login_with_token(url, &username, &token)
++        .await
++        .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()).into())
++}
++
++pub async fn oneforall_finalize_profile(
++    result: crate::util::oneforall_account::OneForAllLoginResult,
++    profile_id: uuid::Uuid,
++) -> crate::Result<Credentials> {
++    let state = State::get().await?;
++    let (profile, record) =
++        crate::util::oneforall_account::finalize_profile(result, profile_id)
++            .await
++            .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()))?;
++    let expires = record.expires;
++    crate::util::oneforall_account::upsert_record(
++        &state.directories,
++        profile.id,
++        record,
++    )
++    .await
++    .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()))?;
++
++    let credentials = Credentials::new_oneforall(profile.id, profile.name, expires);
++    credentials.upsert(&state.pool).await?;
++
++    if let Err(error) =
++        crate::onboarding_checklist::mark_logged_into_minecraft().await
++    {
++        tracing::warn!(
++            "Failed to mark Minecraft login in onboarding checklist: {error}"
++        );
++    }
++
++    Ok(credentials)
++}
++
++pub async fn oneforall_get_appearance(
++    profile_id: uuid::Uuid,
++) -> crate::Result<crate::util::oneforall_account::OneForAllAppearance> {
++    let state = State::get().await?;
++    let record = load_fresh_oneforall_record(&state, profile_id).await?;
++    crate::util::oneforall_account::get_appearance(profile_id, &record)
++        .await
++        .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()).into())
++}
++
++pub async fn oneforall_get_cape_texture(
++    profile_id: uuid::Uuid,
++    preset: String,
++) -> crate::Result<String> {
++    let state = State::get().await?;
++    let record = load_fresh_oneforall_record(&state, profile_id).await?;
++    crate::util::oneforall_account::get_cape_preset_texture(&record, &preset)
++        .await
++        .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()).into())
++}
++
++pub async fn oneforall_upload_skin(
++    profile_id: uuid::Uuid,
++    png_bytes: Vec<u8>,
++    slim: bool,
++) -> crate::Result<()> {
++    let state = State::get().await?;
++    let record = load_fresh_oneforall_record(&state, profile_id).await?;
++    crate::util::oneforall_account::upload_skin(&record, png_bytes, slim)
++        .await
++        .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()).into())
++}
++
++pub async fn oneforall_reset_skin(profile_id: uuid::Uuid) -> crate::Result<()> {
++    let state = State::get().await?;
++    let record = load_fresh_oneforall_record(&state, profile_id).await?;
++    crate::util::oneforall_account::reset_skin(&record)
++        .await
++        .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()).into())
++}
++
++pub async fn oneforall_select_cape(
++    profile_id: uuid::Uuid,
++    cape_id: Option<String>,
++) -> crate::Result<()> {
++    let state = State::get().await?;
++    let record = load_fresh_oneforall_record(&state, profile_id).await?;
++    crate::util::oneforall_account::select_cape(&record, cape_id.as_deref())
++        .await
++        .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()).into())
++}
++
++pub async fn oneforall_rename_account(
++    profile_id: uuid::Uuid,
++    new_name: String,
++) -> crate::Result<Credentials> {
++    let state = State::get().await?;
++    let mut record = load_fresh_oneforall_record(&state, profile_id).await?;
++    let renamed = crate::util::oneforall_account::rename_account(
++        profile_id, &record, &new_name,
++    )
++    .await
++    .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()))?;
++    record.username = renamed.clone();
++    crate::util::oneforall_account::upsert_record(
++        &state.directories,
++        profile_id,
++        record.clone(),
++    )
++    .await
++    .map_err(|e| crate::ErrorKind::LauncherError(e.to_string()))?;
++
++    let credentials =
++        Credentials::new_oneforall(profile_id, renamed, record.expires);
++    credentials.upsert(&state.pool).await?;
++    Ok(credentials)
++}
++
+ #[tracing::instrument]
+ pub async fn get_default_user() -> crate::Result<Option<uuid::Uuid>> {
+     let state = State::get().await?;
+@@ -101,6 +290,13 @@ pub async fn remove_user(uuid: uuid::Uuid) -> crate::Result<()> {
+ 
+     if let Some((uuid, user)) = users.remove(&uuid) {
+         Credentials::remove(uuid, &state.pool).await?;
++        if user.is_oneforall_account() {
++            let _ = crate::util::oneforall_account::remove_record(
++                &state.directories,
++                uuid,
++            )
++            .await;
++        }
+ 
+         analytics::add_event(
+             "Generic",
+diff --git a/packages/app-lib/src/launcher/mod.rs b/packages/app-lib/src/launcher/mod.rs
+index 31c705d..73d3983 100644
+--- a/packages/app-lib/src/launcher/mod.rs
++++ b/packages/app-lib/src/launcher/mod.rs
+@@ -1242,7 +1242,7 @@ pub async fn launch_minecraft(
+         &java_version.architecture,
+         minecraft_updated,
+     )?);
+-    let jvm_args = args::get_jvm_arguments(
++    let mut jvm_args = args::get_jvm_arguments(
+         args.get(&d::minecraft::ArgumentType::Jvm)
+             .map(|x| x.as_slice()),
+         &natives_dir,
+@@ -1336,9 +1336,27 @@ pub async fn launch_minecraft(
+     tracing::info!(instance_id = %instance.id, sandboxed, "Resolved sandbox for launch");
+ 
+     let profile = credentials.maybe_online_profile().await;
++    let launch_access_token = if credentials.is_oneforall_account() {
++        let plan = crate::util::oneforall_account::prepare_launch_args(
++            &state.directories,
++            profile.id,
++        )
++        .await;
++        if plan.local_play
++            && let Some(reason) = &plan.local_play_reason
++        {
++            tracing::warn!(
++                "OneForAll account launching in local play: {reason}"
++            );
++        }
++        jvm_args.extend(plan.jvm_args);
++        plan.access_token
++    } else {
++        credentials.access_token.clone()
++    };
+     let sandbox_session = sandbox::prepare_session(
+         profile.id,
+-        credentials.access_token.clone(),
++        launch_access_token,
+         sandboxed,
+     );
+ 
+diff --git a/packages/app-lib/src/state/minecraft_auth.rs b/packages/app-lib/src/state/minecraft_auth.rs
+index 76a6145..721604a 100644
+--- a/packages/app-lib/src/state/minecraft_auth.rs
++++ b/packages/app-lib/src/state/minecraft_auth.rs
+@@ -463,8 +463,8 @@ impl Credentials {
+         &mut self,
+         exec: impl sqlx::Executor<'_, Database = sqlx::Sqlite> + Copy,
+     ) -> crate::Result<()> {
+-        // Offline accounts have nothing to refresh
+-        if self.is_offline_account() {
++        // Offline and OneForAll accounts do not use Mojang OAuth refresh
++        if self.is_offline_account() || self.is_oneforall_account() {
+             return Ok(());
+         }
+ 
+@@ -595,9 +595,9 @@ impl Credentials {
+         &self,
+         cache_intent: OnlineProfileCacheIntent,
+     ) -> Option<Arc<MinecraftProfile>> {
+-        // Offline accounts have no Mojang profile; skip the request entirely
+-        // (a fake token would only trigger 401s and the auth error backoff)
+-        if self.is_offline_account() {
++        // Offline and OneForAll accounts have no Mojang profile; skip the request entirely
++        // (a fake/Drasl token would only trigger 401s and the auth error backoff)
++        if self.is_offline_account() || self.is_oneforall_account() {
+             return None;
+         }
+ 
+@@ -904,6 +904,32 @@ impl Credentials {
+             == crate::util::offline_account::OFFLINE_REFRESH_TOKEN
+     }
+ 
++    /// Whether this is a OneForAll (Drasl / Yggdrasil) account.
++    /// Metadata and real session tokens live in `oneforall_accounts.json`.
++    pub fn is_oneforall_account(&self) -> bool {
++        self.refresh_token
++            == crate::util::oneforall_account::ONEFORALL_REFRESH_TOKEN
++    }
++
++    /// Creates an active OneForAll account placeholder row for the main DB.
++    /// Keeps the SQLite schema identical to upstream Modrinth App.
++    pub fn new_oneforall(id: Uuid, username: String, expires: DateTime<Utc>) -> Self {
++        Self {
++            offline_profile: MinecraftProfile {
++                id,
++                name: username,
++                ..MinecraftProfile::default()
++            },
++            access_token: crate::util::offline_account::OFFLINE_ACCESS_TOKEN
++                .to_string(),
++            refresh_token:
++                crate::util::oneforall_account::ONEFORALL_REFRESH_TOKEN
++                    .to_string(),
++            expires,
++            active: true,
++        }
++    }
++
+     /// Creates an active offline account for `username`, using the same UUID
+     /// vanilla offline-mode servers derive from the name.
+     pub fn new_offline(username: &str) -> crate::Result<Self> {
+@@ -934,13 +960,19 @@ impl Credentials {
+         })
+     }
+ 
+-    /// Fails for offline accounts; used by features that need Mojang's APIs.
++    /// Fails for offline/OneForAll accounts; used by features that need Mojang's APIs.
+     pub fn ensure_online_account(&self) -> crate::Result<()> {
+         if self.is_offline_account() {
+             anyhow::bail!(ErrorKind::InputError(
+                 "This is not available for offline accounts".to_string()
+             ));
+         }
++        if self.is_oneforall_account() {
++            anyhow::bail!(ErrorKind::InputError(
++                "Manage skins and capes for OneForAll accounts using the OneForAll skins dialog"
++                    .to_string()
++            ));
++        }
+         Ok(())
+     }
+ }
+@@ -975,13 +1007,14 @@ impl Serialize for Credentials {
+                 ),
+         };
+ 
+-        let mut ser = serializer.serialize_struct("Credentials", 6)?;
++        let mut ser = serializer.serialize_struct("Credentials", 7)?;
+         ser.serialize_field("profile", &*profile)?;
+         ser.serialize_field("access_token", &self.access_token)?;
+         ser.serialize_field("refresh_token", &self.refresh_token)?;
+         ser.serialize_field("expires", &self.expires)?;
+         ser.serialize_field("active", &self.active)?;
+         ser.serialize_field("offline", &self.is_offline_account())?;
++        ser.serialize_field("oneforall", &self.is_oneforall_account())?;
+         ser.end()
+     }
+ }
+diff --git a/packages/app-lib/src/util/mod.rs b/packages/app-lib/src/util/mod.rs
+index 437fb20..8550e08 100644
+--- a/packages/app-lib/src/util/mod.rs
++++ b/packages/app-lib/src/util/mod.rs
+@@ -7,6 +7,7 @@ pub mod io;
+ pub mod jre;
+ pub mod network;
+ pub mod offline_account;
++pub mod oneforall_account;
+ pub mod platform;
+ pub mod protocol_version;
+ pub mod redactions;
+diff --git a/packages/app-lib/src/util/oneforall_account.rs b/packages/app-lib/src/util/oneforall_account.rs
+new file mode 100644
+index 0000000..99a79df
+--- /dev/null
++++ b/packages/app-lib/src/util/oneforall_account.rs
+@@ -0,0 +1,1256 @@
++//! OneForAll (Drasl / Yggdrasil) account authentication, secondary store,
++//! `authlib-injector` launch preparation, and appearance (skins/capes/rename).
++//!
++//! Main Modrinth SQLite DB compatibility is preserved: `minecraft_users` only
++//! stores a row with `refresh_token = ONEFORALL_REFRESH_TOKEN`, while all Drasl
++//! metadata (`api_url`, `client_token`, real `access_token`, `expires`,
++//! `signed_out`) lives in a separate private JSON file
++//! (`oneforall_accounts.json`) inside the launcher files directory.
++
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++use std::sync::LazyLock;
++use std::time::Duration;
++
++use base64::Engine as _;
++use base64::engine::general_purpose::STANDARD;
++use chrono::{DateTime, Utc};
++use reqwest::{Client, Method, Response, StatusCode, Url, redirect::Policy};
++use serde::{Deserialize, Serialize};
++use sha2::{Digest, Sha256};
++use tokio::sync::Mutex;
++use uuid::Uuid;
++
++use crate::state::DirectoryInfo;
++use crate::util::offline_account::is_valid_username;
++
++/// Marker stored in `minecraft_users.refresh_token` for OneForAll accounts.
++/// Keeps the main SQLite schema identical to upstream Modrinth App.
++pub const ONEFORALL_REFRESH_TOKEN: &str = "oneforall-account";
++
++/// Default hosted OneForAll Drasl authlib-injector endpoint.
++pub const DEFAULT_AUTH_URL: &str =
++    "https://oneforall.tailbdaf19.ts.net:8443/authlib-injector";
++
++/// Default OneForAll Plus API origin.
++pub const DEFAULT_PLUS_API: &str = "https://oneforall.tailbdaf19.ts.net";
++
++const AUTHLIB_INJECTOR_VERSION: &str = "1.2.8";
++const AUTHLIB_INJECTOR_SHA256: &str =
++    "9c7f4343e6c82034958ffb48c14a2cb0c85928be7283103ce17da00c6d5a7b10";
++const AUTHLIB_INJECTOR_URL: &str =
++    "https://authlib-injector.yushi.moe/artifact/56/authlib-injector-1.2.8.jar";
++
++const METADATA_LIMIT: usize = 16 * 1024;
++const TEXTURE_LIMIT: usize = 2 * 1024 * 1024;
++const RESPONSE_LIMIT: usize = 64 * 1024;
++const STORE_FILENAME: &str = "oneforall_accounts.json";
++
++static STORE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
++
++static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
++    Client::builder()
++        .redirect(Policy::none())
++        .connect_timeout(Duration::from_secs(10))
++        .timeout(Duration::from_secs(30))
++        .user_agent("modrinth-app-oneforall-patch")
++        .build()
++        .expect("OneForAll HTTP client configuration should be valid")
++});
++
++static DOWNLOAD_CLIENT: LazyLock<Client> = LazyLock::new(|| {
++    Client::builder()
++        .redirect(Policy::limited(5))
++        .connect_timeout(Duration::from_secs(15))
++        .timeout(Duration::from_secs(60))
++        .user_agent("modrinth-app-oneforall-patch")
++        .build()
++        .expect("OneForAll download client configuration should be valid")
++});
++
++#[derive(Debug, thiserror::Error)]
++pub enum OneForAllError {
++    #[error("Invalid OneForAll server URL: {0}")]
++    InvalidUrl(String),
++    #[error("OneForAll request failed: {0}")]
++    Request(#[from] reqwest::Error),
++    #[error("OneForAll server rejected the request (HTTP {0}).")]
++    Rejected(u16),
++    #[error("OneForAll rejected the saved session token. Please sign in again.")]
++    InvalidSession,
++    #[error("OneForAll returned an invalid response: {0}")]
++    InvalidResponse(String),
++    #[error("OneForAll storage error: {0}")]
++    Io(String),
++}
++
++impl OneForAllError {
++    pub fn is_transient(&self) -> bool {
++        match self {
++            Self::Request(err) => {
++                err.is_timeout() || err.is_connect() || err.is_request()
++            }
++            Self::Rejected(429 | 500..=599) => true,
++            _ => false,
++        }
++    }
++}
++
++/// Persisted record in the secondary `oneforall_accounts.json` store.
++#[derive(Clone, Serialize, Deserialize)]
++pub struct OneForAllAccountRecord {
++    pub api_url: String,
++    pub client_token: String,
++    pub access_token: String,
++    pub username: String,
++    pub expires: DateTime<Utc>,
++    #[serde(default)]
++    pub signed_out: bool,
++}
++
++impl std::fmt::Debug for OneForAllAccountRecord {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("OneForAllAccountRecord")
++            .field("api_url", &self.api_url)
++            .field("username", &self.username)
++            .field("expires", &self.expires)
++            .field("signed_out", &self.signed_out)
++            .finish_non_exhaustive()
++    }
++}
++
++#[derive(Default, Serialize, Deserialize)]
++struct StoreFile {
++    #[serde(default = "store_version")]
++    version: u32,
++    #[serde(default)]
++    accounts: HashMap<Uuid, OneForAllAccountRecord>,
++}
++
++fn store_version() -> u32 {
++    1
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++pub struct OneForAllProfile {
++    pub id: Uuid,
++    pub name: String,
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++pub struct OneForAllDeviceSession {
++    pub api_url: String,
++    pub user_code: String,
++    pub device_code: String,
++    pub verification_url: String,
++    pub expires_in: u64,
++    pub interval: u64,
++}
++
++#[derive(Clone, Serialize, Deserialize)]
++pub struct OneForAllLoginResult {
++    pub api_url: String,
++    pub access_token: String,
++    pub client_token: String,
++    pub profiles: Vec<OneForAllProfile>,
++    pub selected: Option<Uuid>,
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++#[serde(tag = "status", rename_all = "snake_case")]
++pub enum OneForAllPollStatus {
++    Pending,
++    RateLimited { retry_after_secs: u64 },
++    Authorized { result: OneForAllLoginResult },
++    Rejected { code: u16 },
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++pub struct OneForAllCapePreset {
++    pub id: String,
++    pub name: String,
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++pub struct OneForAllCapePresets {
++    pub presets: Vec<OneForAllCapePreset>,
++    pub active: Option<String>,
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++pub struct OneForAllAppearance {
++    pub skin_data_url: Option<String>,
++    pub has_skin: bool,
++    pub slim: bool,
++    pub cape_data_url: Option<String>,
++    pub has_cape: bool,
++    pub capes: Option<OneForAllCapePresets>,
++}
++
++#[derive(Clone, Debug)]
++pub struct LaunchAuthPlan {
++    pub access_token: String,
++    pub jvm_args: Vec<String>,
++    pub local_play: bool,
++    pub local_play_reason: Option<String>,
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct TokenResponse {
++    access_token: String,
++    #[serde(default)]
++    client_token: String,
++    selected_profile: Option<OneForAllProfile>,
++    #[serde(default)]
++    available_profiles: Vec<OneForAllProfile>,
++}
++
++#[derive(Deserialize)]
++struct DeviceResponse {
++    user_code: String,
++    device_code: String,
++    expires_in: u64,
++    interval: u64,
++}
++
++fn store_path(dirs: &DirectoryInfo) -> PathBuf {
++    dirs.launcher_files_dir().join(STORE_FILENAME)
++}
++
++async fn write_private_atomic(
++    path: &Path,
++    bytes: &[u8],
++) -> Result<(), OneForAllError> {
++    if let Some(parent) = path.parent() {
++        tokio::fs::create_dir_all(parent)
++            .await
++            .map_err(|e| OneForAllError::Io(e.to_string()))?;
++    }
++    let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
++    tokio::fs::write(&tmp, bytes)
++        .await
++        .map_err(|e| OneForAllError::Io(e.to_string()))?;
++
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        let _ = tokio::fs::set_permissions(
++            &tmp,
++            std::fs::Permissions::from_mode(0o600),
++        )
++        .await;
++    }
++
++    tokio::fs::rename(&tmp, path)
++        .await
++        .map_err(|e| OneForAllError::Io(e.to_string()))?;
++    Ok(())
++}
++
++async fn read_store_unlocked(dirs: &DirectoryInfo) -> StoreFile {
++    let path = store_path(dirs);
++    let Ok(bytes) = tokio::fs::read(&path).await else {
++        return StoreFile::default();
++    };
++    serde_json::from_slice(&bytes).unwrap_or_default()
++}
++
++pub async fn load_record(
++    dirs: &DirectoryInfo,
++    id: Uuid,
++) -> Option<OneForAllAccountRecord> {
++    let _guard = STORE_LOCK.lock().await;
++    read_store_unlocked(dirs).await.accounts.remove(&id)
++}
++
++pub async fn upsert_record(
++    dirs: &DirectoryInfo,
++    id: Uuid,
++    record: OneForAllAccountRecord,
++) -> Result<(), OneForAllError> {
++    let _guard = STORE_LOCK.lock().await;
++    let mut store = read_store_unlocked(dirs).await;
++    store.version = 1;
++    store.accounts.insert(id, record);
++    let json = serde_json::to_vec_pretty(&store)
++        .map_err(|e| OneForAllError::Io(e.to_string()))?;
++    write_private_atomic(&store_path(dirs), &json).await
++}
++
++pub async fn remove_record(
++    dirs: &DirectoryInfo,
++    id: Uuid,
++) -> Result<(), OneForAllError> {
++    let _guard = STORE_LOCK.lock().await;
++    let mut store = read_store_unlocked(dirs).await;
++    if store.accounts.remove(&id).is_some() {
++        let json = serde_json::to_vec_pretty(&store)
++            .map_err(|e| OneForAllError::Io(e.to_string()))?;
++        write_private_atomic(&store_path(dirs), &json).await?;
++    }
++    Ok(())
++}
++
++fn validate_api_url(raw: &str) -> Result<Url, OneForAllError> {
++    let trimmed = raw.trim().trim_end_matches('/');
++    let url = Url::parse(trimmed).map_err(|_| {
++        OneForAllError::InvalidUrl(
++            "Enter an http:// or https:// server URL".into(),
++        )
++    })?;
++    if !matches!(url.scheme(), "https" | "http")
++        || url.host_str().is_none()
++        || !url.username().is_empty()
++        || url.password().is_some()
++        || url.query().is_some()
++        || url.fragment().is_some()
++    {
++        return Err(OneForAllError::InvalidUrl(
++            "Use HTTP(S) without embedded credentials, query or fragment"
++                .into(),
++        ));
++    }
++    if !url.path().ends_with("/authlib-injector") {
++        return Err(OneForAllError::InvalidUrl(
++            "Use the Drasl URL ending in /authlib-injector".into(),
++        ));
++    }
++    let loopback = matches!(
++        url.host_str(),
++        Some("localhost" | "127.0.0.1" | "[::1]")
++    );
++    if url.scheme() != "https" && !loopback {
++        return Err(OneForAllError::InvalidUrl(
++            "OneForAll sign-in requires HTTPS or local loopback".into(),
++        ));
++    }
++    Ok(url)
++}
++
++fn portal_root(api_url: &str) -> Result<Url, OneForAllError> {
++    let mut url = validate_api_url(api_url)?;
++    let root_path = url
++        .path()
++        .strip_suffix("/authlib-injector")
++        .ok_or_else(|| {
++            OneForAllError::InvalidUrl(
++                "Use the Drasl URL ending in /authlib-injector".into(),
++            )
++        })?
++        .to_string();
++    url.set_path(&format!("{root_path}/"));
++    Ok(url)
++}
++
++fn portal_route(api_url: &str, action: &str) -> Result<Url, OneForAllError> {
++    let mut url = validate_api_url(api_url)?;
++    let root_path = url
++        .path()
++        .strip_suffix("/authlib-injector")
++        .ok_or_else(|| {
++            OneForAllError::InvalidUrl(
++                "Use the Drasl URL ending in /authlib-injector".into(),
++            )
++        })?
++        .to_string();
++    url.set_path(&format!("{root_path}/web/launcher/{action}"));
++    Ok(url)
++}
++
++fn authserver_endpoint(
++    api_url: &str,
++    path: &str,
++) -> Result<Url, OneForAllError> {
++    let base = validate_api_url(api_url)?;
++    let joined = validate_api_url(&format!("{}/authlib-injector", base.as_str().trim_end_matches("/authlib-injector")))
++        .and_then(|_| {
++            Url::parse(&format!(
++                "{}{path}",
++                base.as_str().trim_end_matches('/')
++            ))
++            .map_err(|e| OneForAllError::InvalidUrl(e.to_string()))
++        })?;
++    if joined.origin() != base.origin() {
++        return Err(OneForAllError::InvalidUrl(
++            "Authentication endpoint must share the server origin".into(),
++        ));
++    }
++    Ok(joined)
++}
++
++fn is_invalid_session_body(body: &[u8]) -> bool {
++    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|error| {
++        error["error"].as_str() == Some("ForbiddenOperationException")
++            && error["errorMessage"].as_str() == Some("Invalid token")
++    })
++}
++
++async fn classify_rejection(mut response: Response) -> OneForAllError {
++    let status = response.status().as_u16();
++    if !matches!(status, 401 | 403) {
++        return OneForAllError::Rejected(status);
++    }
++    let mut body = Vec::new();
++    while let Ok(Some(chunk)) = response.chunk().await {
++        if body.len() + chunk.len() > 4096 {
++            return OneForAllError::Rejected(status);
++        }
++        body.extend_from_slice(&chunk);
++    }
++    if is_invalid_session_body(&body) {
++        OneForAllError::InvalidSession
++    } else {
++        OneForAllError::Rejected(status)
++    }
++}
++
++fn response_to_login(
++    api_url: String,
++    data: TokenResponse,
++) -> Result<OneForAllLoginResult, OneForAllError> {
++    if data.access_token.is_empty() || data.client_token.is_empty() {
++        return Err(OneForAllError::InvalidResponse(
++            "Missing authentication tokens".into(),
++        ));
++    }
++    let selected = data.selected_profile.as_ref().map(|p| p.id);
++    let profiles = if let Some(profile) = data.selected_profile {
++        vec![profile]
++    } else {
++        data.available_profiles
++    };
++    if profiles.is_empty()
++        || profiles.iter().any(|p| p.name.is_empty() || p.id.is_nil())
++    {
++        return Err(OneForAllError::InvalidResponse(
++            "No playable Minecraft profiles".into(),
++        ));
++    }
++    Ok(OneForAllLoginResult {
++        api_url,
++        access_token: data.access_token,
++        client_token: data.client_token,
++        profiles,
++        selected,
++    })
++}
++
++/// Begins the browser device-code login flow against OneForAll's Drasl server.
++pub async fn begin_device_login(
++    api_url: &str,
++) -> Result<OneForAllDeviceSession, OneForAllError> {
++    let normalized = validate_api_url(api_url)?.as_str().trim_end_matches('/').to_string();
++    let response = HTTP_CLIENT
++        .post(portal_route(&normalized, "device")?)
++        .timeout(Duration::from_secs(10))
++        .send()
++        .await?;
++    if !response.status().is_success() {
++        return Err(OneForAllError::Rejected(response.status().as_u16()));
++    }
++    let device: DeviceResponse = response.json().await?;
++    if device.user_code.len() != 8
++        || device.device_code.len() != 64
++        || !device.user_code.bytes().all(|b| b.is_ascii_hexdigit())
++        || !device.device_code.bytes().all(|b| b.is_ascii_hexdigit())
++        || !(1..=600).contains(&device.expires_in)
++        || !(1..=30).contains(&device.interval)
++    {
++        return Err(OneForAllError::InvalidResponse(
++            "Invalid OneForAll approval request".into(),
++        ));
++    }
++    let mut verification_url = portal_route(&normalized, "approve")?;
++    verification_url
++        .query_pairs_mut()
++        .append_pair("code", &device.user_code);
++
++    Ok(OneForAllDeviceSession {
++        api_url: normalized,
++        user_code: device.user_code,
++        device_code: device.device_code,
++        verification_url: verification_url.to_string(),
++        expires_in: device.expires_in,
++        interval: device.interval,
++    })
++}
++
++/// Performs a single poll of the OneForAll device-code login flow.
++pub async fn poll_device_login_once(
++    session: &OneForAllDeviceSession,
++) -> Result<OneForAllPollStatus, OneForAllError> {
++    let normalized = validate_api_url(&session.api_url)?
++        .as_str()
++        .trim_end_matches('/')
++        .to_string();
++    let url = portal_route(&normalized, "token")?;
++    let response = HTTP_CLIENT
++        .post(url)
++        .timeout(Duration::from_secs(10))
++        .json(&serde_json::json!({ "device_code": &session.device_code }))
++        .send()
++        .await?;
++    match response.status().as_u16() {
++        200 => {
++            let data: TokenResponse = response.json().await?;
++            let result = response_to_login(normalized, data)?;
++            Ok(OneForAllPollStatus::Authorized { result })
++        }
++        202 => Ok(OneForAllPollStatus::Pending),
++        429 => Ok(OneForAllPollStatus::RateLimited {
++            retry_after_secs: (session.interval + 5).min(60),
++        }),
++        code => Ok(OneForAllPollStatus::Rejected { code }),
++    }
++}
++
++/// Signs in directly using a OneForAll username and Drasl Minecraft token.
++pub async fn login_with_token(
++    api_url: &str,
++    username: &str,
++    token: &str,
++) -> Result<OneForAllLoginResult, OneForAllError> {
++    let normalized = validate_api_url(api_url)?
++        .as_str()
++        .trim_end_matches('/')
++        .to_string();
++    let (username, token) = (username.trim(), token.trim());
++    if username.is_empty() || token.is_empty() {
++        return Err(OneForAllError::Rejected(401));
++    }
++    let response = HTTP_CLIENT
++        .post(authserver_endpoint(&normalized, "/authserver/authenticate")?)
++        .json(&serde_json::json!({
++            "username": username,
++            "password": token,
++            "agent": { "name": "Minecraft", "version": 1 }
++        }))
++        .send()
++        .await?;
++    if !response.status().is_success() {
++        return Err(classify_rejection(response).await);
++    }
++    let data: TokenResponse = response.json().await?;
++    response_to_login(normalized, data)
++}
++
++/// Validates a saved OneForAll session without rotating the token.
++pub async fn validate_session(
++    record: &OneForAllAccountRecord,
++) -> Result<(), OneForAllError> {
++    let response = HTTP_CLIENT
++        .post(authserver_endpoint(&record.api_url, "/authserver/validate")?)
++        .timeout(Duration::from_secs(4))
++        .json(&serde_json::json!({
++            "accessToken": &record.access_token,
++            "clientToken": &record.client_token,
++        }))
++        .send()
++        .await?;
++    if response.status() == StatusCode::NO_CONTENT {
++        Ok(())
++    } else {
++        Err(classify_rejection(response).await)
++    }
++}
++
++/// Refreshes a OneForAll Yggdrasil session token.
++pub async fn refresh_session(
++    profile_id: Uuid,
++    record: &OneForAllAccountRecord,
++) -> Result<OneForAllAccountRecord, OneForAllError> {
++    let response = HTTP_CLIENT
++        .post(authserver_endpoint(&record.api_url, "/authserver/refresh")?)
++        .json(&serde_json::json!({
++            "accessToken": &record.access_token,
++            "clientToken": &record.client_token,
++            "selectedProfile": {
++                "id": profile_id.simple().to_string(),
++                "name": &record.username,
++            }
++        }))
++        .send()
++        .await?;
++    if !response.status().is_success() {
++        return Err(classify_rejection(response).await);
++    }
++    let data: TokenResponse = response.json().await?;
++    if data.access_token.is_empty() {
++        return Err(OneForAllError::InvalidResponse(
++            "Missing access token".into(),
++        ));
++    }
++    let profile = data.selected_profile.ok_or_else(|| {
++        OneForAllError::InvalidResponse("No selected profile".into())
++    })?;
++    if profile.id != profile_id || profile.name.is_empty() {
++        return Err(OneForAllError::InvalidResponse(
++            "Server changed the selected profile".into(),
++        ));
++    }
++    Ok(OneForAllAccountRecord {
++        api_url: record.api_url.clone(),
++        client_token: if data.client_token.is_empty() {
++            record.client_token.clone()
++        } else {
++            data.client_token
++        },
++        access_token: data.access_token,
++        username: profile.name,
++        expires: Utc::now() + chrono::Duration::hours(12),
++        signed_out: false,
++    })
++}
++
++/// Binds the selected profile from a `OneForAllLoginResult` and returns
++/// `(profile, record)` ready to store.
++pub async fn finalize_profile(
++    result: OneForAllLoginResult,
++    profile_id: Uuid,
++) -> Result<(OneForAllProfile, OneForAllAccountRecord), OneForAllError> {
++    let profile = result
++        .profiles
++        .iter()
++        .find(|p| p.id == profile_id)
++        .ok_or_else(|| {
++            OneForAllError::InvalidResponse("Unknown profile".into())
++        })?
++        .clone();
++    let record = OneForAllAccountRecord {
++        api_url: result.api_url,
++        client_token: result.client_token,
++        access_token: result.access_token,
++        username: profile.name.clone(),
++        expires: Utc::now() + chrono::Duration::hours(12),
++        signed_out: false,
++    };
++    if result.selected == Some(profile_id) {
++        return Ok((profile, record));
++    }
++    let refreshed = refresh_session(profile_id, &record).await?;
++    Ok((
++        OneForAllProfile {
++            id: profile_id,
++            name: refreshed.username.clone(),
++        },
++        refreshed,
++    ))
++}
++
++fn sha256_hex(bytes: &[u8]) -> String {
++    Sha256::digest(bytes)
++        .iter()
++        .map(|b| format!("{b:02x}"))
++        .collect()
++}
++
++fn sanitize_public_metadata(body: &[u8]) -> Option<String> {
++    if body.len() > METADATA_LIMIT {
++        return None;
++    }
++    let metadata: serde_json::Value = serde_json::from_slice(body).ok()?;
++    let metadata = metadata.as_object()?;
++    let mut public = serde_json::Map::new();
++    if let Some(value) = metadata.get("signaturePublickey") {
++        let key = value.as_str()?;
++        let pem = key
++            .trim()
++            .strip_prefix("-----BEGIN PUBLIC KEY-----")?
++            .strip_suffix("-----END PUBLIC KEY-----")?;
++        let compact: String = pem.split_whitespace().collect();
++        STANDARD.decode(&compact).ok()?;
++        public.insert("signaturePublickey".into(), value.clone());
++    }
++    if let Some(value) = metadata.get("skinDomains") {
++        if value.as_array()?.iter().any(|v| v.as_str().is_none()) {
++            return None;
++        }
++        public.insert("skinDomains".into(), value.clone());
++    }
++    if let Some(flags) = metadata.get("meta").and_then(|v| v.as_object()) {
++        let features = flags
++            .iter()
++            .filter(|(k, v)| k.starts_with("feature.") && v.is_boolean())
++            .map(|(k, v)| (k.clone(), v.clone()))
++            .collect();
++        public.insert("meta".into(), serde_json::Value::Object(features));
++    }
++    Some(serde_json::Value::Object(public).to_string())
++}
++
++async fn read_cached_metadata(
++    dirs: &DirectoryInfo,
++    api_url: &str,
++) -> Option<String> {
++    let key = sha256_hex(api_url.as_bytes());
++    let path = dirs
++        .launcher_files_dir()
++        .join("oneforall_auth_metadata")
++        .join(key);
++    let bytes = tokio::fs::read(&path).await.ok()?;
++    sanitize_public_metadata(&bytes).map(|public| STANDARD.encode(public))
++}
++
++async fn write_cached_metadata(
++    dirs: &DirectoryInfo,
++    api_url: &str,
++    public_json: &str,
++) {
++    let key = sha256_hex(api_url.as_bytes());
++    let path = dirs
++        .launcher_files_dir()
++        .join("oneforall_auth_metadata")
++        .join(key);
++    let _ = write_private_atomic(&path, public_json.as_bytes()).await;
++}
++
++/// Fetches (and caches) public `authlib-injector` metadata for `api_url`.
++/// Returns `(effective_authority, base64_metadata)` when online.
++async fn fetch_metadata(
++    dirs: &DirectoryInfo,
++    api_url: &str,
++) -> Result<Option<(String, String)>, OneForAllError> {
++    let origin = validate_api_url(api_url)?;
++    let mut current = origin.clone();
++    for _ in 0..3 {
++        let response = match HTTP_CLIENT
++            .get(current.clone())
++            .timeout(Duration::from_secs(4))
++            .send()
++            .await
++        {
++            Ok(r) => r,
++            Err(_) => return Ok(None),
++        };
++        if response.status().is_server_error()
++            || response.status().as_u16() == 429
++        {
++            return Ok(None);
++        }
++        if let Some(location) =
++            response.headers().get("x-authlib-injector-api-location")
++        {
++            let target = current
++                .join(location.to_str().map_err(|_| {
++                    OneForAllError::InvalidUrl(
++                        "Invalid API location header".into(),
++                    )
++                })?)
++                .map_err(|_| {
++                    OneForAllError::InvalidUrl(
++                        "Invalid API location header".into(),
++                    )
++                })?;
++            if target.origin() != origin.origin() {
++                return Err(OneForAllError::InvalidUrl(
++                    "API location header points to another origin".into(),
++                ));
++            }
++            if target != current {
++                current = target;
++                continue;
++            }
++        }
++        if !response.status().is_success() {
++            return Ok(None);
++        }
++        let body = match response.bytes().await {
++            Ok(b) if b.len() <= METADATA_LIMIT => b,
++            _ => return Ok(None),
++        };
++        let Some(public) = sanitize_public_metadata(&body) else {
++            return Err(OneForAllError::InvalidResponse(
++                "Invalid authlib-injector metadata".into(),
++            ));
++        };
++        write_cached_metadata(dirs, api_url, &public).await;
++        return Ok(Some((
++            current.to_string(),
++            STANDARD.encode(public),
++        )));
++    }
++    Ok(None)
++}
++
++fn injector_jar_path(dirs: &DirectoryInfo) -> PathBuf {
++    dirs.libraries_dir()
++        .join("oneforall")
++        .join(format!("authlib-injector-{AUTHLIB_INJECTOR_VERSION}.jar"))
++}
++
++async fn ensure_authlib_injector(
++    dirs: &DirectoryInfo,
++) -> Result<PathBuf, OneForAllError> {
++    let jar = injector_jar_path(dirs);
++    if let Ok(bytes) = tokio::fs::read(&jar).await
++        && sha256_hex(&bytes) == AUTHLIB_INJECTOR_SHA256
++    {
++        return Ok(jar);
++    }
++
++    let response = DOWNLOAD_CLIENT.get(AUTHLIB_INJECTOR_URL).send().await?;
++    if !response.status().is_success() {
++        return Err(OneForAllError::Rejected(response.status().as_u16()));
++    }
++    let bytes = response.bytes().await?;
++    if sha256_hex(&bytes) != AUTHLIB_INJECTOR_SHA256 {
++        return Err(OneForAllError::InvalidResponse(
++            "authlib-injector SHA-256 verification failed".into(),
++        ));
++    }
++    if let Some(parent) = jar.parent() {
++        tokio::fs::create_dir_all(parent)
++            .await
++            .map_err(|e| OneForAllError::Io(e.to_string()))?;
++    }
++    let tmp = jar.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
++    tokio::fs::write(&tmp, &bytes)
++        .await
++        .map_err(|e| OneForAllError::Io(e.to_string()))?;
++    tokio::fs::rename(&tmp, &jar)
++        .await
++        .map_err(|e| OneForAllError::Io(e.to_string()))?;
++    Ok(jar)
++}
++
++/// Prepares JVM arguments and session token for launching Minecraft with a
++/// OneForAll account. Automatically falls back to local play (dummy token,
++/// saved username/UUID) if the session is signed out or the server is
++/// unreachable.
++pub async fn prepare_launch_args(
++    dirs: &DirectoryInfo,
++    profile_id: Uuid,
++) -> LaunchAuthPlan {
++    let Some(mut record) = load_record(dirs, profile_id).await else {
++        return LaunchAuthPlan {
++            access_token: "0".to_string(),
++            jvm_args: vec!["-Dpolyplus.apiUrl=https://127.0.0.1:1".to_string()],
++            local_play: true,
++            local_play_reason: Some("Missing OneForAll session; sign in again.".to_string()),
++        };
++    };
++
++    if record.signed_out || record.access_token.is_empty() {
++        return LaunchAuthPlan {
++            access_token: "0".to_string(),
++            jvm_args: vec!["-Dpolyplus.apiUrl=https://127.0.0.1:1".to_string()],
++            local_play: true,
++            local_play_reason: Some("OneForAll session signed out; launching in local play.".to_string()),
++        };
++    }
++
++    // Refresh if expiring soon; keep saved session on transient failure.
++    if record.expires <= Utc::now() + chrono::Duration::minutes(5) {
++        match refresh_session(profile_id, &record).await {
++            Ok(refreshed) => {
++                let _ = upsert_record(dirs, profile_id, refreshed.clone()).await;
++                record = refreshed;
++            }
++            Err(OneForAllError::InvalidSession) => {
++                record.signed_out = true;
++                record.access_token.clear();
++                let _ = upsert_record(dirs, profile_id, record).await;
++                return LaunchAuthPlan {
++                    access_token: "0".to_string(),
++                    jvm_args: vec!["-Dpolyplus.apiUrl=https://127.0.0.1:1".to_string()],
++                    local_play: true,
++                    local_play_reason: Some(
++                        "OneForAll session expired; sign in again.".to_string(),
++                    ),
++                };
++            }
++            Err(err) => {
++                tracing::warn!("OneForAll refresh failed before launch: {err}");
++            }
++        }
++    }
++
++    let (effective_authority, metadata_b64, local_play, reason) =
++        match fetch_metadata(dirs, &record.api_url).await {
++            Ok(Some((auth, meta))) => (auth, Some(meta), false, None),
++            Ok(None) => {
++                let cached = read_cached_metadata(dirs, &record.api_url).await;
++                (
++                    record.api_url.clone(),
++                    cached,
++                    true,
++                    Some("OneForAll auth server unreachable; launching in local play.".to_string()),
++                )
++            }
++            Err(err) => {
++                tracing::warn!("OneForAll metadata check failed: {err}");
++                let cached = read_cached_metadata(dirs, &record.api_url).await;
++                (
++                    record.api_url.clone(),
++                    cached,
++                    true,
++                    Some(format!("OneForAll metadata error: {err}")),
++                )
++            }
++        };
++
++    if local_play {
++        return LaunchAuthPlan {
++            access_token: "0".to_string(),
++            jvm_args: vec!["-Dpolyplus.apiUrl=https://127.0.0.1:1".to_string()],
++            local_play: true,
++            local_play_reason: reason,
++        };
++    }
++
++    let jar = match ensure_authlib_injector(dirs).await {
++        Ok(jar) => jar,
++        Err(err) => {
++            tracing::warn!("Failed to prepare authlib-injector: {err}");
++            return LaunchAuthPlan {
++                access_token: "0".to_string(),
++                jvm_args: vec!["-Dpolyplus.apiUrl=https://127.0.0.1:1".to_string()],
++                local_play: true,
++                local_play_reason: Some(format!(
++                    "Could not prepare authlib-injector: {err}"
++                )),
++            };
++        }
++    };
++
++    let mut jvm_args = vec![
++        format!("-javaagent:{}={}", jar.display(), effective_authority),
++        format!("-Doneforall.accountId={profile_id}"),
++        format!("-Dpolyplus.apiUrl={DEFAULT_PLUS_API}"),
++    ];
++    if let Some(meta) = metadata_b64 {
++        jvm_args.push(format!("-Dauthlibinjector.yggdrasil.prefetched={meta}"));
++    }
++
++    LaunchAuthPlan {
++        access_token: record.access_token,
++        jvm_args,
++        local_play: false,
++        local_play_reason: None,
++    }
++}
++
++async fn limited_bytes(
++    mut response: Response,
++    limit: usize,
++) -> Result<Vec<u8>, OneForAllError> {
++    if !response.status().is_success() {
++        return Err(classify_rejection(response).await);
++    }
++    let mut bytes = Vec::new();
++    while let Some(chunk) = response.chunk().await? {
++        if bytes.len() + chunk.len() > limit {
++            return Err(OneForAllError::InvalidResponse(
++                "Response exceeded maximum allowed size".into(),
++            ));
++        }
++        bytes.extend_from_slice(&chunk);
++    }
++    Ok(bytes)
++}
++
++fn services_url(api_url: &str, suffix: &str) -> Result<Url, OneForAllError> {
++    let root = portal_root(api_url)?;
++    root.join(&format!("services/minecraft/profile/{suffix}"))
++        .map_err(|e| OneForAllError::InvalidUrl(e.to_string()))
++}
++
++async fn fetch_same_origin_png_data_url(
++    root: &Url,
++    url_str: &str,
++) -> Option<String> {
++    let parsed = Url::parse(url_str).ok()?;
++    if parsed.origin() != root.origin()
++        || !parsed.username().is_empty()
++        || parsed.password().is_some()
++        || parsed.query().is_some()
++        || parsed.fragment().is_some()
++    {
++        return None;
++    }
++    let response = HTTP_CLIENT.get(parsed).send().await.ok()?;
++    let bytes = limited_bytes(response, TEXTURE_LIMIT).await.ok()?;
++    Some(format!(
++        "data:image/png;base64,{}",
++        STANDARD.encode(&bytes)
++    ))
++}
++
++#[derive(Deserialize)]
++struct SessionProfile {
++    id: Uuid,
++    #[serde(default)]
++    properties: Vec<SessionProperty>,
++}
++
++#[derive(Deserialize)]
++struct SessionProperty {
++    name: String,
++    value: String,
++}
++
++#[derive(Default, Deserialize)]
++#[serde(rename_all = "UPPERCASE")]
++struct ProfileTexturesPayload {
++    #[serde(default)]
++    textures: ProfileTextures,
++}
++
++#[derive(Default, Deserialize)]
++#[serde(rename_all = "UPPERCASE")]
++struct ProfileTextures {
++    skin: Option<TextureEntry>,
++    cape: Option<TextureEntry>,
++}
++
++#[derive(Deserialize)]
++struct TextureEntry {
++    url: String,
++    metadata: Option<TextureMeta>,
++}
++
++#[derive(Deserialize)]
++struct TextureMeta {
++    model: Option<String>,
++}
++
++/// Loads the player's current Drasl skin, cape, and approved cape presets.
++pub async fn get_appearance(
++    profile_id: Uuid,
++    record: &OneForAllAccountRecord,
++) -> Result<OneForAllAppearance, OneForAllError> {
++    let root = portal_root(&record.api_url)?;
++    let profile_url = root
++        .join(&format!("session/minecraft/profile/{}", profile_id.simple()))
++        .map_err(|e| OneForAllError::InvalidUrl(e.to_string()))?;
++    let profile_bytes =
++        limited_bytes(HTTP_CLIENT.get(profile_url).send().await?, RESPONSE_LIMIT)
++            .await?;
++    let profile: SessionProfile = serde_json::from_slice(&profile_bytes)
++        .map_err(|e| OneForAllError::InvalidResponse(e.to_string()))?;
++    if profile.id != profile_id {
++        return Err(OneForAllError::InvalidResponse(
++            "OneForAll returned a different player profile".into(),
++        ));
++    }
++
++    let textures = match profile.properties.into_iter().find(|p| p.name == "textures") {
++        Some(prop) => {
++            let decoded = STANDARD.decode(prop.value).map_err(|_| {
++                OneForAllError::InvalidResponse("Invalid texture property".into())
++            })?;
++            let payload: ProfileTexturesPayload = serde_json::from_slice(&decoded)
++                .map_err(|e| OneForAllError::InvalidResponse(e.to_string()))?;
++            payload.textures
++        }
++        None => ProfileTextures::default(),
++    };
++
++    let has_skin = textures.skin.is_some();
++    let has_cape = textures.cape.is_some();
++    let slim = textures
++        .skin
++        .as_ref()
++        .and_then(|s| s.metadata.as_ref())
++        .and_then(|m| m.model.as_deref())
++        == Some("slim");
++
++    let skin_data_url = match textures.skin {
++        Some(s) => fetch_same_origin_png_data_url(&root, &s.url).await,
++        None => None,
++    };
++    let cape_data_url = match textures.cape {
++        Some(c) => fetch_same_origin_png_data_url(&root, &c.url).await,
++        None => None,
++    };
++
++    let capes = match HTTP_CLIENT
++        .get(services_url(&record.api_url, "capes/presets")?)
++        .bearer_auth(&record.access_token)
++        .send()
++        .await
++    {
++        Ok(resp) if resp.status() == StatusCode::NOT_FOUND => None,
++        Ok(resp) if resp.status().is_success() => {
++            let bytes = limited_bytes(resp, RESPONSE_LIMIT).await.ok();
++            bytes.and_then(|b| serde_json::from_slice(&b).ok())
++        }
++        _ => None,
++    };
++
++    Ok(OneForAllAppearance {
++        skin_data_url,
++        has_skin,
++        slim,
++        cape_data_url,
++        has_cape,
++        capes,
++    })
++}
++
++pub async fn get_cape_preset_texture(
++    record: &OneForAllAccountRecord,
++    preset: &str,
++) -> Result<String, OneForAllError> {
++    if preset.is_empty()
++        || preset.len() > 64
++        || !preset.bytes().all(|b| {
++            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
++        })
++    {
++        return Err(OneForAllError::InvalidResponse(
++            "Invalid cape preset ID".into(),
++        ));
++    }
++    let url = services_url(
++        &record.api_url,
++        &format!("capes/presets/{preset}/texture"),
++    )?;
++    let response = HTTP_CLIENT
++        .get(url)
++        .bearer_auth(&record.access_token)
++        .send()
++        .await?;
++    let bytes = limited_bytes(response, TEXTURE_LIMIT).await?;
++    Ok(format!(
++        "data:image/png;base64,{}",
++        STANDARD.encode(&bytes)
++    ))
++}
++
++pub async fn upload_skin(
++    record: &OneForAllAccountRecord,
++    png_bytes: Vec<u8>,
++    slim: bool,
++) -> Result<(), OneForAllError> {
++    if png_bytes.is_empty() || png_bytes.len() > TEXTURE_LIMIT {
++        return Err(OneForAllError::InvalidResponse(
++            "Skin PNG must be under 2 MB".into(),
++        ));
++    }
++    let part = reqwest::multipart::Part::bytes(png_bytes)
++        .file_name("skin.png")
++        .mime_str("image/png")
++        .map_err(|e| OneForAllError::InvalidResponse(e.to_string()))?;
++    let form = reqwest::multipart::Form::new()
++        .text("variant", if slim { "slim" } else { "classic" })
++        .part("file", part);
++    let response = HTTP_CLIENT
++        .post(services_url(&record.api_url, "skins")?)
++        .bearer_auth(&record.access_token)
++        .multipart(form)
++        .send()
++        .await?;
++    if !response.status().is_success() {
++        return Err(classify_rejection(response).await);
++    }
++    Ok(())
++}
++
++pub async fn reset_skin(
++    record: &OneForAllAccountRecord,
++) -> Result<(), OneForAllError> {
++    let response = HTTP_CLIENT
++        .delete(services_url(&record.api_url, "skins/active")?)
++        .bearer_auth(&record.access_token)
++        .send()
++        .await?;
++    if !response.status().is_success() {
++        return Err(classify_rejection(response).await);
++    }
++    Ok(())
++}
++
++pub async fn select_cape(
++    record: &OneForAllAccountRecord,
++    cape_id: Option<&str>,
++) -> Result<(), OneForAllError> {
++    let url = services_url(&record.api_url, "capes/active")?;
++    let request = match cape_id {
++        None => HTTP_CLIENT.request(Method::DELETE, url),
++        Some(id) => HTTP_CLIENT
++            .request(Method::PUT, url)
++            .json(&serde_json::json!({ "capeId": id })),
++    };
++    let response = request
++        .bearer_auth(&record.access_token)
++        .send()
++        .await?;
++    if !response.status().is_success() {
++        return Err(classify_rejection(response).await);
++    }
++    Ok(())
++}
++
++pub async fn rename_account(
++    profile_id: Uuid,
++    record: &OneForAllAccountRecord,
++    new_name: &str,
++) -> Result<String, OneForAllError> {
++    let new_name = new_name.trim();
++    if !is_valid_username(new_name) {
++        return Err(OneForAllError::InvalidResponse(
++            "Usernames must be 3-16 characters: letters, numbers and underscores"
++                .into(),
++        ));
++    }
++    let url = services_url(
++        &record.api_url,
++        &format!("launcher-name/{new_name}"),
++    )?;
++    let response = HTTP_CLIENT
++        .put(url)
++        .bearer_auth(&record.access_token)
++        .send()
++        .await?;
++    if !response.status().is_success() {
++        return Err(classify_rejection(response).await);
++    }
++    let renamed: OneForAllProfile = response.json().await?;
++    if renamed.id != profile_id || renamed.name != new_name {
++        return Err(OneForAllError::InvalidResponse(
++            "Account server returned an unexpected player profile".into(),
++        ));
++    }
++    Ok(renamed.name)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn validates_oneforall_endpoints() {
++        assert!(validate_api_url(DEFAULT_AUTH_URL).is_ok());
++        assert!(validate_api_url("http://127.0.0.1:8080/authlib-injector").is_ok());
++        assert!(validate_api_url("http://example.com/authlib-injector").is_err());
++        assert!(validate_api_url("https://example.com/api").is_err());
++        assert!(
++            portal_route(DEFAULT_AUTH_URL, "device").unwrap().as_str()
++                == "https://oneforall.tailbdaf19.ts.net:8443/web/launcher/device"
++        );
++    }
++
++    #[test]
++    fn distinguishes_invalid_session_from_gateway_denial() {
++        assert!(is_invalid_session_body(
++            br#"{"error":"ForbiddenOperationException","errorMessage":"Invalid token"}"#
++        ));
++        assert!(!is_invalid_session_body(
++            br#"{"error":"ForbiddenOperationException","errorMessage":"Access denied"}"#
++        ));
++        assert!(!is_invalid_session_body(b"<html>403</html>"));
++    }
++
++    #[test]
++    fn sanitizes_metadata_to_public_fields_only() {
++        let raw = br#"{"skinDomains":[".example.test"],"accessToken":"secret","meta":{"feature.no_mojang_namespace":true,"other":123}}"#;
++        let out: serde_json::Value =
++            serde_json::from_str(&sanitize_public_metadata(raw).unwrap()).unwrap();
++        assert_eq!(out["skinDomains"][0], ".example.test");
++        assert_eq!(out["meta"]["feature.no_mojang_namespace"], true);
++        assert!(out.get("accessToken").is_none());
++        assert!(out["meta"].get("other").is_none());
++    }
++}
+-- 
+2.53.0
+
