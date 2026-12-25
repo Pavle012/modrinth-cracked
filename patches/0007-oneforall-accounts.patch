@@ -784,14 +784,14 @@ index 7a37932..b9f6ba5 100644
 +#[tauri::command]
 +pub async fn oneforall_begin_device_login(
 +    api_url: Option<String>,
-+) -> Result<theseus::util::oneforall_account::OneForAllDeviceSession> {
++) -> Result<minecraft_auth::OneForAllDeviceSession> {
 +    Ok(minecraft_auth::oneforall_begin_device_login(api_url).await?)
 +}
 +
 +#[tauri::command]
 +pub async fn oneforall_poll_device_login(
-+    session: theseus::util::oneforall_account::OneForAllDeviceSession,
-+) -> Result<theseus::util::oneforall_account::OneForAllPollStatus> {
++    session: minecraft_auth::OneForAllDeviceSession,
++) -> Result<minecraft_auth::OneForAllPollStatus> {
 +    Ok(minecraft_auth::oneforall_poll_device_login(session).await?)
 +}
 +
@@ -800,13 +800,13 @@ index 7a37932..b9f6ba5 100644
 +    api_url: Option<String>,
 +    username: String,
 +    token: String,
-+) -> Result<theseus::util::oneforall_account::OneForAllLoginResult> {
++) -> Result<minecraft_auth::OneForAllLoginResult> {
 +    Ok(minecraft_auth::oneforall_login_with_token(api_url, username, token).await?)
 +}
 +
 +#[tauri::command]
 +pub async fn oneforall_finalize_profile(
-+    result: theseus::util::oneforall_account::OneForAllLoginResult,
++    result: minecraft_auth::OneForAllLoginResult,
 +    profile_id: uuid::Uuid,
 +) -> Result<Credentials> {
 +    Ok(minecraft_auth::oneforall_finalize_profile(result, profile_id).await?)
@@ -815,7 +815,7 @@ index 7a37932..b9f6ba5 100644
 +#[tauri::command]
 +pub async fn oneforall_get_appearance(
 +    profile_id: uuid::Uuid,
-+) -> Result<theseus::util::oneforall_account::OneForAllAppearance> {
++) -> Result<minecraft_auth::OneForAllAppearance> {
 +    Ok(minecraft_auth::oneforall_get_appearance(profile_id).await?)
 +}
 +
@@ -896,10 +896,15 @@ diff --git a/packages/app-lib/src/api/minecraft_auth.rs b/packages/app-lib/src/a
 index 21cb2ce..41d670f 100644
 --- a/packages/app-lib/src/api/minecraft_auth.rs
 +++ b/packages/app-lib/src/api/minecraft_auth.rs
-@@ -71,6 +71,195 @@ pub async fn add_offline_user(username: &str) -> crate::Result<Credentials> {
+@@ -71,6 +71,200 @@ pub async fn add_offline_user(username: &str) -> crate::Result<Credentials> {
      Ok(credentials)
  }
  
++pub use crate::util::oneforall_account::{
++    OneForAllAppearance, OneForAllDeviceSession, OneForAllLoginResult,
++    OneForAllPollStatus,
++};
++
 +async fn load_fresh_oneforall_record(
 +    state: &State,
 +    profile_id: uuid::Uuid,
