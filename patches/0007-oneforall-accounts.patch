@@ -1,22 +1,22 @@
-From c0fd775d08cb7b286345d13aa37a81af5790f11d Mon Sep 17 00:00:00 2001
+From 0c44769a1aa08afa15579104f1a774c76e8782ec Mon Sep 17 00:00:00 2001
 From: Pavle012 <pavle.tomic.32300@gmail.com>
-Date: Fri, 25 Dec 2026 18:44:28 +0100
+Date: Sat, 26 Dec 2026 13:17:04 +0100
 Subject: [PATCH] Add OneForAll (Drasl) account support
 
 ---
- .../ui/skin/OneForAllSkinsModal.vue           |  241 ++++
+ .../ui/skin/OneForAllSkinsModal.vue           |  241 +++
  .../minecraft-accounts/accounts-card.vue      |  292 +++-
  apps/app-frontend/src/helpers/auth.js         |   44 +
  apps/app-frontend/src/pages/Skins.vue         |   21 +-
  apps/app/build.rs                             |   11 +
  apps/app/src/api/auth.rs                      |  107 ++
  packages/app-lib/src/api/instance/run.rs      |    1 +
- packages/app-lib/src/api/minecraft_auth.rs    |  196 +++
- packages/app-lib/src/launcher/mod.rs          |   22 +-
+ packages/app-lib/src/api/minecraft_auth.rs    |  201 +++
+ packages/app-lib/src/launcher/mod.rs          |   39 +-
  packages/app-lib/src/state/minecraft_auth.rs  |   47 +-
  packages/app-lib/src/util/mod.rs              |    1 +
- .../app-lib/src/util/oneforall_account.rs     | 1256 +++++++++++++++++
- 12 files changed, 2228 insertions(+), 11 deletions(-)
+ .../app-lib/src/util/oneforall_account.rs     | 1391 +++++++++++++++++
+ 12 files changed, 2384 insertions(+), 12 deletions(-)
  create mode 100644 apps/app-frontend/src/components/ui/skin/OneForAllSkinsModal.vue
  create mode 100644 packages/app-lib/src/util/oneforall_account.rs
 
@@ -756,7 +756,7 @@ index ba0979c..f14ed21 100644
                          "ely_texture",
                          "ely_download_skin",
 diff --git a/apps/app/src/api/auth.rs b/apps/app/src/api/auth.rs
-index 7a37932..b9f6ba5 100644
+index 7a37932..5f97629 100644
 --- a/apps/app/src/api/auth.rs
 +++ b/apps/app/src/api/auth.rs
 @@ -13,6 +13,17 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
@@ -893,7 +893,7 @@ index e7f0566..b2549ac 100644
          && !project_id.trim().is_empty()
      {
 diff --git a/packages/app-lib/src/api/minecraft_auth.rs b/packages/app-lib/src/api/minecraft_auth.rs
-index 21cb2ce..41d670f 100644
+index 21cb2ce..56aca4f 100644
 --- a/packages/app-lib/src/api/minecraft_auth.rs
 +++ b/packages/app-lib/src/api/minecraft_auth.rs
 @@ -71,6 +71,200 @@ pub async fn add_offline_user(username: &str) -> crate::Result<Credentials> {
@@ -1097,7 +1097,7 @@ index 21cb2ce..41d670f 100644
  #[tracing::instrument]
  pub async fn get_default_user() -> crate::Result<Option<uuid::Uuid>> {
      let state = State::get().await?;
-@@ -101,6 +290,13 @@ pub async fn remove_user(uuid: uuid::Uuid) -> crate::Result<()> {
+@@ -101,6 +295,13 @@ pub async fn remove_user(uuid: uuid::Uuid) -> crate::Result<()> {
  
      if let Some((uuid, user)) = users.remove(&uuid) {
          Credentials::remove(uuid, &state.pool).await?;
@@ -1112,9 +1112,18 @@ index 21cb2ce..41d670f 100644
          analytics::add_event(
              "Generic",
 diff --git a/packages/app-lib/src/launcher/mod.rs b/packages/app-lib/src/launcher/mod.rs
-index 31c705d..73d3983 100644
+index 31c705d..809aaa8 100644
 --- a/packages/app-lib/src/launcher/mod.rs
 +++ b/packages/app-lib/src/launcher/mod.rs
+@@ -1141,7 +1141,7 @@ pub async fn launch_minecraft(
+         })
+         .transpose()?;
+ 
+-    let env_args = Vec::from(env_args);
++    let mut env_args = Vec::from(env_args);
+ 
+     // Check if instance has a running process, and reject running the command if it does
+     if crate::state::instance_has_running_process(&instance.id, state).await? {
 @@ -1242,7 +1242,7 @@ pub async fn launch_minecraft(
          &java_version.architecture,
          minecraft_updated,
@@ -1124,7 +1133,7 @@ index 31c705d..73d3983 100644
          args.get(&d::minecraft::ArgumentType::Jvm)
              .map(|x| x.as_slice()),
          &natives_dir,
-@@ -1336,9 +1336,27 @@ pub async fn launch_minecraft(
+@@ -1336,9 +1336,42 @@ pub async fn launch_minecraft(
      tracing::info!(instance_id = %instance.id, sandboxed, "Resolved sandbox for launch");
  
      let profile = credentials.maybe_online_profile().await;
@@ -1132,6 +1141,9 @@ index 31c705d..73d3983 100644
 +        let plan = crate::util::oneforall_account::prepare_launch_args(
 +            &state.directories,
 +            profile.id,
++            &content_set.game_version,
++            content_set.loader.as_str(),
++            java_version.parsed_version,
 +        )
 +        .await;
 +        if plan.local_play
@@ -1141,7 +1153,19 @@ index 31c705d..73d3983 100644
 +                "OneForAll account launching in local play: {reason}"
 +            );
 +        }
++        jvm_args.retain(|arg| !arg.starts_with("-Dpolyplus.apiUrl="));
++        jvm_args.splice(..0, plan.prepend_jvm_args);
 +        jvm_args.extend(plan.jvm_args);
++        env_args.retain(|(key, _)| {
++            !matches!(
++                key.as_str(),
++                "POLYPLUS_TOKEN"
++                    | "POLYPLUS_TOKEN_PROFILE"
++                    | "JAVA_TOOL_OPTIONS"
++                    | "JDK_JAVA_OPTIONS"
++                    | "_JAVA_OPTIONS"
++            )
++        });
 +        plan.access_token
 +    } else {
 +        credentials.access_token.clone()
@@ -1265,10 +1289,10 @@ index 437fb20..8550e08 100644
  pub mod redactions;
 diff --git a/packages/app-lib/src/util/oneforall_account.rs b/packages/app-lib/src/util/oneforall_account.rs
 new file mode 100644
-index 0000000..99a79df
+index 0000000..80acc47
 --- /dev/null
 +++ b/packages/app-lib/src/util/oneforall_account.rs
-@@ -0,0 +1,1266 @@
+@@ -0,0 +1,1391 @@
 +//! OneForAll (Drasl / Yggdrasil) account authentication, secondary store,
 +//! `authlib-injector` launch preparation, and appearance (skins/capes/rename).
 +//!
@@ -1288,7 +1312,7 @@ index 0000000..99a79df
 +use chrono::{DateTime, Utc};
 +use reqwest::{Client, Method, Response, StatusCode, Url, redirect::Policy};
 +use serde::{Deserialize, Serialize};
-+use sha2::{Digest, Sha256};
++use sha2::{Digest, Sha256, Sha512};
 +use tokio::sync::Mutex;
 +use uuid::Uuid;
 +
@@ -1311,6 +1335,31 @@ index 0000000..99a79df
 +    "9c7f4343e6c82034958ffb48c14a2cb0c85928be7283103ce17da00c6d5a7b10";
 +const AUTHLIB_INJECTOR_URL: &str =
 +    "https://authlib-injector.yushi.moe/artifact/56/authlib-injector-1.2.8.jar";
++
++const EOS_AGENT_VERSION: &str = "0.4.1";
++const EOS_AGENT_SIZE: usize = 482_468;
++const EOS_AGENT_SHA256: &str =
++    "186b3040f44db34030bb392ef2427ebb92ebed3e1561186581d1e3e3e101d13b";
++const EOS_AGENT_SHA512: &str =
++    "5e63084469396ef302517d3cf52378a545f10889b7b5250e284de0c1f04d059fa2a36b7c2ea2a5559dbfe03f774e9ace0287af48174370f876f6574285444716";
++const EOS_AGENT_URL: &str =
++    "https://github.com/OneForAllLauncher/oneforall-helper-agent/releases/download/v0.4.1/oneforall-eos-agent-0.4.1.jar";
++
++const EOS_COMPATIBILITY: &[(&str, &str, u32)] = &[
++    ("1.8.9", "ornithe", 25),
++    ("1.21.1", "fabric", 21),
++    ("1.21.4", "fabric", 21),
++    ("1.21.5", "fabric", 21),
++    ("1.21.8", "fabric", 21),
++    ("1.21.10", "fabric", 21),
++    ("1.21.11", "fabric", 21),
++    ("26.1", "fabric", 25),
++    ("26.1.1", "fabric", 25),
++    ("26.1.2", "fabric", 25),
++    ("26.2", "fabric", 25),
++    ("26.3", "fabric", 25),
++    ("26.4", "fabric", 25),
++];
 +
 +const METADATA_LIMIT: usize = 16 * 1024;
 +const TEXTURE_LIMIT: usize = 2 * 1024 * 1024;
@@ -1356,6 +1405,7 @@ index 0000000..99a79df
 +}
 +
 +impl OneForAllError {
++    #[allow(dead_code)]
 +    pub fn is_transient(&self) -> bool {
 +        match self {
 +            Self::Request(err) => {
@@ -1471,6 +1521,7 @@ index 0000000..99a79df
 +#[derive(Clone, Debug)]
 +pub struct LaunchAuthPlan {
 +    pub access_token: String,
++    pub prepend_jvm_args: Vec<String>,
 +    pub jvm_args: Vec<String>,
 +    pub local_play: bool,
 +    pub local_play_reason: Option<String>,
@@ -1817,6 +1868,7 @@ index 0000000..99a79df
 +}
 +
 +/// Validates a saved OneForAll session without rotating the token.
++#[allow(dead_code)]
 +pub async fn validate_session(
 +    record: &OneForAllAccountRecord,
 +) -> Result<(), OneForAllError> {
@@ -1924,6 +1976,68 @@ index 0000000..99a79df
 +        .iter()
 +        .map(|b| format!("{b:02x}"))
 +        .collect()
++}
++
++fn sha512_hex(bytes: &[u8]) -> String {
++    Sha512::digest(bytes)
++        .iter()
++        .map(|b| format!("{b:02x}"))
++        .collect()
++}
++
++fn eos_agent_supported(game_version: &str, loader: &str, java_major: u32) -> bool {
++    if EOS_COMPATIBILITY.iter().any(|(mc, l, min_java)| {
++        *mc == game_version && *l == loader && java_major >= *min_java
++    }) {
++        return true;
++    }
++    // dynamicRealmsGuard handles newer named Java 25+ Fabric clients
++    loader == "fabric" && java_major >= 25
++}
++
++fn eos_agent_jar_path(dirs: &DirectoryInfo) -> PathBuf {
++    dirs.libraries_dir()
++        .join("oneforall")
++        .join("eos-agent")
++        .join(format!("oneforall-eos-agent-{EOS_AGENT_VERSION}.jar"))
++}
++
++async fn ensure_eos_agent(dirs: &DirectoryInfo) -> Result<PathBuf, OneForAllError> {
++    let jar = eos_agent_jar_path(dirs);
++    if let Ok(bytes) = tokio::fs::read(&jar).await
++        && bytes.len() == EOS_AGENT_SIZE
++        && sha256_hex(&bytes) == EOS_AGENT_SHA256
++        && sha512_hex(&bytes) == EOS_AGENT_SHA512
++    {
++        return Ok(jar);
++    }
++
++    let response = DOWNLOAD_CLIENT.get(EOS_AGENT_URL).send().await?;
++    if !response.status().is_success() {
++        return Err(OneForAllError::Rejected(response.status().as_u16()));
++    }
++    let bytes = response.bytes().await?;
++    if bytes.len() != EOS_AGENT_SIZE
++        || sha256_hex(&bytes) != EOS_AGENT_SHA256
++        || sha512_hex(&bytes) != EOS_AGENT_SHA512
++    {
++        return Err(OneForAllError::InvalidResponse(
++            "OneForAll EOS helper agent verification failed".into(),
++        ));
++    }
++    if let Some(parent) = jar.parent() {
++        tokio::fs::create_dir_all(parent)
++            .await
++            .map_err(|e| OneForAllError::Io(e.to_string()))?;
++    }
++    let tmp = jar.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
++    tokio::fs::write(&tmp, &bytes)
++        .await
++        .map_err(|e| OneForAllError::Io(e.to_string()))?;
++    tokio::fs::rename(&tmp, &jar)
++        .await
++        .map_err(|e| OneForAllError::Io(e.to_string()))?;
++    Ok(jar)
 +}
 +
 +fn sanitize_public_metadata(body: &[u8]) -> Option<String> {
@@ -2099,13 +2213,21 @@ index 0000000..99a79df
 +/// OneForAll account. Automatically falls back to local play (dummy token,
 +/// saved username/UUID) if the session is signed out or the server is
 +/// unreachable.
++///
++/// For supported Fabric/Ornithe runtimes, also downloads and injects the
++/// verified `oneforall-eos-agent` JAR (enabling OneForAll Plus world hosting
++/// and voice chat) ahead of `authlib-injector`, matching OneForAllLauncher.
 +pub async fn prepare_launch_args(
 +    dirs: &DirectoryInfo,
 +    profile_id: Uuid,
++    game_version: &str,
++    loader: &str,
++    java_major: u32,
 +) -> LaunchAuthPlan {
 +    let Some(mut record) = load_record(dirs, profile_id).await else {
 +        return LaunchAuthPlan {
 +            access_token: "0".to_string(),
++            prepend_jvm_args: vec![],
 +            jvm_args: vec!["-Dpolyplus.apiUrl=https://127.0.0.1:1".to_string()],
 +            local_play: true,
 +            local_play_reason: Some("Missing OneForAll session; sign in again.".to_string()),
@@ -2115,6 +2237,7 @@ index 0000000..99a79df
 +    if record.signed_out || record.access_token.is_empty() {
 +        return LaunchAuthPlan {
 +            access_token: "0".to_string(),
++            prepend_jvm_args: vec![],
 +            jvm_args: vec!["-Dpolyplus.apiUrl=https://127.0.0.1:1".to_string()],
 +            local_play: true,
 +            local_play_reason: Some("OneForAll session signed out; launching in local play.".to_string()),
@@ -2134,6 +2257,7 @@ index 0000000..99a79df
 +                let _ = upsert_record(dirs, profile_id, record).await;
 +                return LaunchAuthPlan {
 +                    access_token: "0".to_string(),
++                    prepend_jvm_args: vec![],
 +                    jvm_args: vec!["-Dpolyplus.apiUrl=https://127.0.0.1:1".to_string()],
 +                    local_play: true,
 +                    local_play_reason: Some(
@@ -2174,6 +2298,7 @@ index 0000000..99a79df
 +    if local_play {
 +        return LaunchAuthPlan {
 +            access_token: "0".to_string(),
++            prepend_jvm_args: vec![],
 +            jvm_args: vec!["-Dpolyplus.apiUrl=https://127.0.0.1:1".to_string()],
 +            local_play: true,
 +            local_play_reason: reason,
@@ -2186,6 +2311,7 @@ index 0000000..99a79df
 +            tracing::warn!("Failed to prepare authlib-injector: {err}");
 +            return LaunchAuthPlan {
 +                access_token: "0".to_string(),
++                prepend_jvm_args: vec![],
 +                jvm_args: vec!["-Dpolyplus.apiUrl=https://127.0.0.1:1".to_string()],
 +                local_play: true,
 +                local_play_reason: Some(format!(
@@ -2195,17 +2321,40 @@ index 0000000..99a79df
 +        }
 +    };
 +
-+    let mut jvm_args = vec![
-+        format!("-javaagent:{}={}", jar.display(), effective_authority),
-+        format!("-Doneforall.accountId={profile_id}"),
-+        format!("-Dpolyplus.apiUrl={DEFAULT_PLUS_API}"),
-+    ];
++    // Match OneForAllLauncher argument order: EOS helper agent + polyplus.apiUrl
++    // come first, followed by accountId, then authlib-injector + prefetched metadata.
++    let mut prepend_jvm_args = Vec::new();
++    let mut jvm_args = Vec::new();
++    if eos_agent_supported(game_version, loader, java_major) {
++        match ensure_eos_agent(dirs).await {
++            Ok(eos_jar) => {
++                if let Some(eos_path) = eos_jar.to_str().filter(|p| !p.contains('=')) {
++                    prepend_jvm_args.push(format!("-javaagent:{eos_path}"));
++                    prepend_jvm_args.push(format!("-Dpolyplus.apiUrl={DEFAULT_PLUS_API}"));
++                } else {
++                    tracing::warn!(
++                        "Skipping OneForAll EOS agent: path contains '=' ({})",
++                        eos_jar.display()
++                    );
++                }
++            }
++            Err(err) => {
++                tracing::warn!(
++                    "Could not prepare OneForAll EOS helper agent (world hosting/voice chat may not work): {err}"
++                );
++            }
++        }
++    }
++
++    jvm_args.push(format!("-Doneforall.accountId={profile_id}"));
++    jvm_args.push(format!("-javaagent:{}={}", jar.display(), effective_authority));
 +    if let Some(meta) = metadata_b64 {
 +        jvm_args.push(format!("-Dauthlibinjector.yggdrasil.prefetched={meta}"));
 +    }
 +
 +    LaunchAuthPlan {
 +        access_token: record.access_token,
++        prepend_jvm_args,
 +        jvm_args,
 +        local_play: false,
 +        local_play_reason: None,
