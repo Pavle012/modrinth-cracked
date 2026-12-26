@@ -1,0 +1,38 @@
+# Maintainer: Pavle012 <https://github.com/Pavle012>
+pkgname=modrinth-cracked-bin
+_tag=v0.25.1-offline.1
+_ver=${_tag#v}
+pkgver=${_ver//-/.}
+pkgrel=1
+pkgdesc='Unofficial patched Modrinth App with offline accounts support (prebuilt binary)'
+arch=('x86_64')
+url='https://github.com/Pavle012/modrinth-cracked'
+license=('GPL-3.0-only' 'MIT')
+depends=(
+  'cairo'
+  'dbus'
+  'gcc-libs'
+  'gdk-pixbuf2'
+  'glib2'
+  'glibc'
+  'gtk3'
+  'hicolor-icon-theme'
+  'libsoup3'
+  'libx11'
+  'libxcursor'
+  'libxext'
+  'libxxf86vm'
+  'webkit2gtk-4.1'
+)
+optdepends=(
+  'xorg-xrandr: for older Minecraft versions'
+)
+provides=('modrinth-app')
+conflicts=('modrinth-app')
+options=('!strip')
+source=("${pkgname}-${pkgver}.deb::${url}/releases/download/${_tag}/Modrinth-App_${_ver}_amd64.deb")
+sha256sums=('2b71c6521b54fa91402fbf72280dbd272c84314a5274c1f1a67857d471b7b796')
+
+package() {
+  bsdtar -xf "${srcdir}/data.tar."* -C "${pkgdir}"
+}

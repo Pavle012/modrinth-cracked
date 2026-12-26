@@ -286,6 +286,96 @@ jobs:
             --title "Modrinth App ${TAG#v} (offline accounts)" \
             --notes "Upstream [$UP](https://github.com/${{ env.UPSTREAM }}/releases/tag/$UP) plus the offline accounts patch. Unsigned builds; this build does not auto-update."
 
+  aur:
+    name: Publish to AUR
+    needs: [check, release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check AUR secret
+        id: check_secret
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::notice::AUR_SSH_PRIVATE_KEY secret not set; skipping AUR publish"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check_secret.outputs.enabled == 'true'
+
+      - uses: actions/download-artifact@v4
+        if: steps.check_secret.outputs.enabled == 'true'
+        with:
+          name: bundle-linux-x64
+          path: dist
+
+      - name: Update PKGBUILD and .SRCINFO
+        if: steps.check_secret.outputs.enabled == 'true'
+        env:
+          TAG: ${{ needs.check.outputs.fork_tag }}
+          VER: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          deb="dist/Modrinth-App_${VER}_amd64.deb"
+          export SHA256=$(sha256sum "$deb" | awk '{print $1}')
+          pkgver="${VER//-/.}"
+          echo "Updating AUR package to pkgver=$pkgver tag=$TAG sha256=$SHA256"
+
+          python3 - <<'EOF'
+          import os, re
+          tag = os.environ["TAG"]
+          ver = os.environ["VER"]
+          pkgver = ver.replace("-", ".")
+          sha = os.environ["SHA256"]
+
+          pb = open("aur/PKGBUILD").read()
+          pb = re.sub(r'(?m)^_tag=.*$', f'_tag={tag}', pb)
+          pb = re.sub(r'(?m)^pkgrel=.*$', 'pkgrel=1', pb)
+          pb = re.sub(r"(?m)^sha256sums=\('.*'\)$", f"sha256sums=('{sha}')", pb)
+          open("aur/PKGBUILD", "w").write(pb)
+
+          si = open("aur/.SRCINFO").read()
+          si = re.sub(r'(?m)^\tpkgver = .*$', f'\tpkgver = {pkgver}', si)
+          si = re.sub(r'(?m)^\tpkgrel = .*$', '\tpkgrel = 1', si)
+          si = re.sub(
+              r'(?m)^\tsource = .*$',
+              f'\tsource = modrinth-cracked-bin-{pkgver}.deb::https://github.com/Pavle012/modrinth-cracked/releases/download/{tag}/Modrinth-App_{ver}_amd64.deb',
+              si,
+          )
+          si = re.sub(r'(?m)^\tsha256sums = .*$', f'\tsha256sums = {sha}', si)
+          open("aur/.SRCINFO", "w").write(si)
+          EOF
+
+      - name: Push to AUR
+        if: steps.check_secret.outputs.enabled == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          VER: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          pkgver="${VER//-/.}"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_aur
+          chmod 600 ~/.ssh/id_aur
+          ssh-keyscan -H aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/id_aur -o IdentitiesOnly=yes"
+
+          git clone ssh://aur@aur.archlinux.org/modrinth-cracked-bin.git /tmp/aur
+          cp aur/PKGBUILD aur/.SRCINFO /tmp/aur/
+          cd /tmp/aur
+          git config user.name "${GITHUB_ACTOR}"
+          git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR package already up to date"
+          else
+            git commit -m "Update to ${pkgver}"
+            git push origin master
+          fi
+
   notify-failure:
     name: Report failed build
     needs: [check, build, release]
