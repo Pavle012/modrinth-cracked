@@ -550,3 +550,16 @@ index 1f1b670..e125367 100644
  				"font-src": ["https://cdn.modrinth.com/fonts/", "https://js.intercomcdn.com"],
  				"img-src": "https: 'unsafe-inline' 'self' asset: http://asset.localhost http://textures.minecraft.net blob: data:",
  				"style-src": "'unsafe-inline' 'self'",
+diff --git a/packages/ui/src/layouts/wrapped/hosting/manage/files.vue b/packages/ui/src/layouts/wrapped/hosting/manage/files.vue
+index 6a2a4c1..32db611 100644
+--- a/packages/ui/src/layouts/wrapped/hosting/manage/files.vue
++++ b/packages/ui/src/layouts/wrapped/hosting/manage/files.vue
+@@ -372,6 +372,8 @@ async function readFileAsBlob(path: string): Promise<Blob> {
+ async function writeFile(path: string, content: string): Promise<void> {
+ 	if (fileWriteDisabled.value) return
+ 	await client.kyros.files_v0.updateFile(path, content)
++	// readFile returns this cached copy, so it has to follow the save
++	queryClient.setQueryData(['file-content', serverId, path], content)
+ 	queryClient.invalidateQueries({ queryKey: ['servers', 'detail', serverId] })
+ 	void promptConfigPush(path)
+ }
