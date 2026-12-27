@@ -1,9 +1,9 @@
 diff --git a/apps/app-frontend/src/features/pelican/adapter.ts b/apps/app-frontend/src/features/pelican/adapter.ts
 new file mode 100644
-index 0000000..8ce5971
+index 0000000..7707c39
 --- /dev/null
 +++ b/apps/app-frontend/src/features/pelican/adapter.ts
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,288 @@
 +/**
 + * Makes Modrinth's hosting screens talk to Pelican: every archon (management) and
 + * kyros (filesystem) method is replaced, so no hosting call reaches Modrinth.
@@ -146,7 +146,8 @@ index 0000000..8ce5971
 +	for (const namespace of [client.archon, client.kyros]) {
 +		for (const moduleName of Object.keys(namespace)) {
 +			const module = namespace[moduleName]
-+			if (moduleName === 'sockets') continue
++			// live connection clients, not request modules
++			if (moduleName === 'sockets' || moduleName === 'sync') continue
 +			const prototype = Object.getPrototypeOf(module)
 +			for (const method of Object.getOwnPropertyNames(prototype)) {
 +				if (method === 'constructor' || method === 'getModuleID') continue
@@ -157,6 +158,12 @@ index 0000000..8ce5971
 +			}
 +		}
 +	}
++
++	// Modrinth's live-sync stream has no Pelican equivalent
++	Object.assign(client.archon.sync, {
++		safeConnectServer: async () => {},
++		disconnect: () => {},
++	})
 +
 +	// the open server, because file calls do not carry a server ID
 +	let current = ''
@@ -342,10 +349,10 @@ index 0000000..b05f19f
 +}
 diff --git a/apps/app-frontend/src/features/pelican/socket.ts b/apps/app-frontend/src/features/pelican/socket.ts
 new file mode 100644
-index 0000000..91051aa
+index 0000000..0a02b65
 --- /dev/null
 +++ b/apps/app-frontend/src/features/pelican/socket.ts
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,86 @@
 +/** Translates the Wings console protocol into the events Modrinth's UI listens for. */
 +export function installSockets(client: any) {
 +	const sockets = client.archon.sockets
@@ -388,6 +395,8 @@ index 0000000..91051aa
 +					connection.isReconnecting = false
 +					clearTimeout(timeout)
 +					emit('auth-ok')
++					// Modrinth's UI waits for this before it treats the server as ready
++					emit('install-progress', { items: [] })
 +					resolve()
 +					send('send logs')
 +					send('send stats')
