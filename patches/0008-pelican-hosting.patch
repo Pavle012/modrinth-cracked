@@ -1,9 +1,9 @@
 diff --git a/apps/app-frontend/src/features/pelican/adapter.ts b/apps/app-frontend/src/features/pelican/adapter.ts
 new file mode 100644
-index 0000000..7707c39
+index 0000000..e7b6636
 --- /dev/null
 +++ b/apps/app-frontend/src/features/pelican/adapter.ts
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,314 @@
 +/**
 + * Makes Modrinth's hosting screens talk to Pelican: every archon (management) and
 + * kyros (filesystem) method is replaced, so no hosting call reaches Modrinth.
@@ -11,6 +11,7 @@ index 0000000..7707c39
 +import { get as getCreds } from '@/helpers/mr_auth'
 +
 +import { api, listServers, request } from './api'
++import { contentApi, detectGameVersion } from './content'
 +import { installSockets } from './socket'
 +
 +const NOT_YET = 'This is not supported with Pelican yet'
@@ -173,6 +174,19 @@ index 0000000..7707c39
 +	}
 +	const files = () => `/servers/${current}/files`
 +
++	// loader and real game version of one server, remembered for a minute
++	const versions = new Map<string, { at: number; value: Promise<string | null> }>()
++	async function resolveVersion(attributes: any) {
++		const { loader, version } = software(attributes)
++		if (!loader || (version && /^\d+(\.\d+)+$/.test(version))) return version
++		let cached = versions.get(attributes.uuid)
++		if (!cached || Date.now() - cached.at > 60_000) {
++			cached = { at: Date.now(), value: detectGameVersion(attributes.uuid, loader.toLowerCase()) }
++			versions.set(attributes.uuid, cached)
++		}
++		return await cached.value
++	}
++
 +	Object.assign(client.archon.servers_v0, {
 +		async list() {
 +			const servers = await Promise.all((await listServers()).map((s) => toServer(s)))
@@ -190,10 +204,12 @@ index 0000000..7707c39
 +		async get(id: string) {
 +			const result = await server(id)
 +			const owner = result.meta?.is_server_owner ?? false
-+			return toServer(
++			const converted = await toServer(
 +				{ ...result.attributes, server_owner: owner },
 +				result.meta?.user_permissions ?? [],
 +			)
++			converted.mc_version = await resolveVersion(result.attributes)
++			return converted
 +		},
 +		power: (id: string, action: string) =>
 +			api(`/servers/${id}/power`, 'POST', { signal: action.toLowerCase() }),
@@ -209,7 +225,12 @@ index 0000000..7707c39
 +
 +	Object.assign(client.archon.servers_v1, {
 +		list: async () => (await listServers()).map(toFull),
-+		get: async (id: string) => toFull((await server(id)).attributes),
++		get: async (id: string) => {
++			const { attributes } = await server(id)
++			const full = toFull(attributes)
++			full.worlds[0].content.game_version = (await resolveVersion(attributes)) ?? ''
++			return full
++		},
 +		getRegions: async () => [],
 +		endIntro: async () => {},
 +	})
@@ -290,6 +311,11 @@ index 0000000..7707c39
 +		},
 +	})
 +
++	Object.assign(
++		client.archon.content_v1,
++		contentApi(client, (id) => client.archon.servers_v0.get(id)),
++	)
++
 +	installSockets(client)
 +}
 diff --git a/apps/app-frontend/src/features/pelican/api.ts b/apps/app-frontend/src/features/pelican/api.ts
@@ -346,6 +372,293 @@ index 0000000..b05f19f
 +		} while (page++ < pages)
 +	}
 +	return [...servers.values()]
++}
+diff --git a/apps/app-frontend/src/features/pelican/content.ts b/apps/app-frontend/src/features/pelican/content.ts
+new file mode 100644
+index 0000000..9abc15c
+--- /dev/null
++++ b/apps/app-frontend/src/features/pelican/content.ts
+@@ -0,0 +1,281 @@
++/** Modrinth's content tab, backed by the server's mods or plugins folder. */
++import { fetch } from '@tauri-apps/plugin-http'
++
++import { api } from './api'
++
++export const CHANGED = 'pelican-content-changed'
++const q = encodeURIComponent
++const base = (id: string) => `/servers/${id}/files`
++
++export function folderFor(loader: string | null) {
++	const name = loader?.toLowerCase() ?? ''
++	if (['paper', 'purpur'].includes(name)) return { dir: 'plugins', kind: 'plugin' }
++	if (['neoforge', 'forge', 'fabric'].includes(name)) return { dir: 'mods', kind: 'mod' }
++	return null
++}
++
++async function list(id: string, directory: string): Promise<any[]> {
++	const result = await api(`${base(id)}/list?directory=${q(directory)}`)
++	return result.data.map((entry: any) => entry.attributes)
++}
++
++async function download(id: string, path: string) {
++	const link = await api(`${base(id)}/download?file=${q(path)}`)
++	const response = await fetch(link.attributes.url)
++	if (!response.ok) throw new Error(`Download failed (HTTP ${response.status})`)
++	return response
++}
++
++/** The egg variable is often "latest", so read the version the server really has. */
++export async function detectGameVersion(id: string, loader: string) {
++	try {
++		if (loader === 'neoforge') {
++			const installed = await list(id, '/libraries/net/neoforged/neoforge')
++			const newest = installed
++				.map((entry) => entry.name)
++				.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0]
++			const [major, minor, patch] = newest.split('-')[0].split('.').map(Number)
++			// 21.1.x is Minecraft 1.21.1; year-based releases are 26.1.0.x -> 26.1
++			if (major >= 26) return [major, minor, patch].filter((n, i) => i < 2 || n).join('.')
++			return minor ? `1.${major}.${minor}` : `1.${major}`
++		}
++		const history = await (await download(id, 'version_history.json')).json()
++		return history.currentVersion.match(/MC: ([\w.-]+)/)?.[1] ?? null
++	} catch {
++		return null
++	}
++}
++
++/** SHA-1 of a file, cached until its size or modification time changes. */
++async function hashFile(id: string, dir: string, file: any) {
++	const key = `pelican-hash:${id}:${dir}:${file.name}:${file.size}:${file.modified_at}`
++	const cached = localStorage.getItem(key)
++	if (cached) return cached
++	const data = await (await download(id, `${dir}/${file.name}`)).arrayBuffer()
++	const digest = await crypto.subtle.digest('SHA-1', data)
++	const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
++	localStorage.setItem(key, hash)
++	return hash
++}
++
++export function contentApi(client: any, getServer: (id: string) => Promise<any>) {
++	const modrinth = (path: string, body: unknown) =>
++		client.request(path, { api: 'labrinth', version: 2, method: 'POST', body })
++
++	async function target(id: string) {
++		const server = await getServer(id)
++		const folder = folderFor(server.loader)
++		if (!folder) throw new Error('This server type has no mods or plugins support')
++		return { server, ...folder }
++	}
++
++	async function jars(id: string, dir: string) {
++		const entries = await list(id, `/${dir}`).catch(async (error) => {
++			// a new server may not have the folder yet
++			if ((await list(id, '/')).some((entry) => entry.name === dir)) throw error
++			return []
++		})
++		return entries.filter((f) => f.is_file && /\.jar(\.disabled)?$/.test(f.name))
++	}
++
++	async function getAddons(id: string, _world: string, options?: any) {
++		const server = await getServer(id)
++		const folder = folderFor(server.loader)
++		const result = {
++			modloader: server.loader?.toLowerCase() ?? null,
++			modloader_version: null,
++			game_version: server.mc_version,
++			update_channel: 'release',
++			modpack: null,
++			files_need_side_type_review: 0,
++			addons: [] as any[],
++		}
++		if (!folder || options?.from_modpack) return result
++
++		const files = await jars(id, folder.dir)
++		const hashes: (string | null)[] = []
++		for (let i = 0; i < files.length; i += 3) {
++			const batch = files.slice(i, i + 3)
++			hashes.push(
++				...(await Promise.all(
++					batch.map((f) => hashFile(id, folder.dir, f).catch(() => null)),
++				)),
++			)
++		}
++
++		const known = hashes.filter(Boolean)
++		let versions: Record<string, any> = {}
++		let updates: Record<string, any> = {}
++		const projects = new Map<string, any>()
++		const environments = new Map<string, any>()
++		if (known.length) {
++			versions = await modrinth('/version_files', { hashes: known, algorithm: 'sha1' })
++			const found = Object.values(versions)
++			if (found.length) {
++				const ids = [...new Set(found.map((v: any) => v.project_id))] as string[]
++				for (const p of await client.labrinth.projects_v2.getMultiple(ids)) projects.set(p.id, p)
++				const full = await client.labrinth.versions_v3.getVersions(found.map((v: any) => v.id))
++				for (const v of full) environments.set(v.id, v.environment)
++				if (server.mc_version) {
++					updates = await modrinth('/version_files/update', {
++						hashes: Object.keys(versions),
++						algorithm: 'sha1',
++						loaders: [server.loader.toLowerCase()],
++						game_versions: [server.mc_version],
++						version_types: ['release'],
++					})
++				}
++			}
++		}
++
++		result.addons = files.map((file, index) => {
++			const hash = hashes[index]
++			const version = hash ? versions[hash] : undefined
++			const project = version ? projects.get(version.project_id) : undefined
++			const newer = hash ? updates[hash] : undefined
++			const disabled = file.name.endsWith('.disabled')
++			const filename = file.name.replace(/\.disabled$/, '')
++			return {
++				id: filename,
++				filename,
++				filesize: file.size,
++				btime: file.created_at,
++				disabled,
++				disabled_server: disabled,
++				disabled_player: false,
++				side_toggle_unlocked: true,
++				manifest: null,
++				kind: folder.kind,
++				from_modpack: false,
++				status: 'installed',
++				pack_client_retained: false,
++				pack_client_depends: false,
++				needs_side_type_review: false,
++				has_update:
++					newer && newer.id !== version?.id && newer.date_published > version?.date_published
++						? newer.id
++						: null,
++				name: project?.title ?? null,
++				project_id: project?.id ?? null,
++				version: version
++					? {
++							id: version.id,
++							name: version.version_number,
++							environment: environments.get(version.id) ?? null,
++						}
++					: null,
++				owner: null,
++				icon_url: project?.icon_url ?? null,
++			}
++		})
++		return result
++	}
++
++	/** The name a file really has on disk, which may carry ".disabled". */
++	async function onDisk(id: string, dir: string, filename: string) {
++		const match = (await jars(id, dir)).find(
++			(f) => f.name === filename || f.name === `${filename}.disabled`,
++		)
++		if (!match) throw new Error(`${filename} is no longer on the server`)
++		return match.name as string
++	}
++
++	const remove = (id: string, dir: string, names: string[]) =>
++		api(`${base(id)}/delete`, 'POST', { root: `/${dir}`, files: names })
++
++	async function pull(id: string, dir: string, projectId: string, versionId?: string | null) {
++		const server = await getServer(id)
++		const version = versionId
++			? await client.labrinth.versions_v2.getVersion(versionId)
++			: (await client.labrinth.versions_v2.getProjectVersions(projectId)).find(
++					(v: any) =>
++						v.loaders.includes(server.loader.toLowerCase()) &&
++						(!server.mc_version || v.game_versions.includes(server.mc_version)),
++				)
++		const file = version?.files.find((f: any) => f.primary) ?? version?.files[0]
++		if (!file) throw new Error('No compatible version found')
++		await api(`${base(id)}/pull`, 'POST', {
++			url: file.url,
++			directory: `/${dir}`,
++			filename: file.filename,
++			foreground: true,
++		})
++		return file.filename as string
++	}
++
++	const changed = async <T>(work: () => Promise<T>) => {
++		try {
++			return await work()
++		} finally {
++			// no live sync with Pelican, so tell the content page to reload
++			setTimeout(() => window.dispatchEvent(new CustomEvent(CHANGED)), 500)
++		}
++	}
++
++	const addAddons = (id: string, _world: string, addons: any[]) =>
++		changed(async () => {
++			const { dir } = await target(id)
++			await list(id, `/${dir}`).catch(() =>
++				api(`${base(id)}/create-folder`, 'POST', { root: '/', name: dir }),
++			)
++			for (const addon of addons) await pull(id, dir, addon.project_id, addon.version_id)
++		})
++
++	const deleteAddons = (id: string, _world: string, items: any[]) =>
++		changed(async () => {
++			const { dir } = await target(id)
++			const names = []
++			for (const item of items) names.push(await onDisk(id, dir, item.filename))
++			await remove(id, dir, names)
++		})
++
++	const setEnabled = (id: string, items: any[], enabled: boolean) =>
++		changed(async () => {
++			const { dir } = await target(id)
++			for (const item of items) {
++				const from = await onDisk(id, dir, item.filename)
++				const to = enabled ? item.filename : `${item.filename}.disabled`
++				if (from !== to) {
++					await api(`${base(id)}/rename`, 'PUT', { root: `/${dir}`, files: [{ from, to }] })
++				}
++			}
++		})
++
++	const updateAddons = (id: string, _world: string, items: any[]) =>
++		changed(async () => {
++			const { dir } = await target(id)
++			const current = await getAddons(id, _world)
++			for (const item of items) {
++				const addon = current.addons.find((a) => a.filename === item.filename)
++				const version = item.version_id ?? addon?.has_update
++				if (!addon?.project_id || !version) throw new Error(`Cannot update ${item.filename}`)
++				const old = await onDisk(id, dir, item.filename)
++				// download first, so a failed update leaves the old file in place
++				const added = await pull(id, dir, addon.project_id, version)
++				const name = old.endsWith('.disabled') ? `${added}.disabled` : added
++				if (old !== added) await remove(id, dir, [old])
++				if (name !== added) {
++					await api(`${base(id)}/rename`, 'PUT', {
++						root: `/${dir}`,
++						files: [{ from: added, to: name }],
++					})
++				}
++			}
++		})
++
++	return {
++		getAddons,
++		addAddons,
++		deleteAddons,
++		deleteAddon: (id: string, w: string, item: any) => deleteAddons(id, w, [item]),
++		updateAddons,
++		updateAddon: (id: string, w: string, item: any) => updateAddons(id, w, [item]),
++		enableAddon: (id: string, _w: string, item: any) => setEnabled(id, [item], true),
++		disableAddon: (id: string, _w: string, item: any) => setEnabled(id, [item], false),
++		enableAddons: (id: string, _w: string, items: any[]) => setEnabled(id, items, true),
++		disableAddons: (id: string, _w: string, items: any[]) => setEnabled(id, items, false),
++		setAddonEnabledServer: (id: string, _w: string, item: any) =>
++			setEnabled(id, [item], item.enabled),
++		getContentGroups: async () => [],
++	}
 +}
 diff --git a/apps/app-frontend/src/features/pelican/socket.ts b/apps/app-frontend/src/features/pelican/socket.ts
 new file mode 100644
@@ -439,6 +752,30 @@ index 0000000..0a02b65
 +		}
 +	}
 +}
+diff --git a/apps/app-frontend/src/platform/adapters/hosting/manage/content-page.vue b/apps/app-frontend/src/platform/adapters/hosting/manage/content-page.vue
+index ab7d242..4dde23b 100644
+--- a/apps/app-frontend/src/platform/adapters/hosting/manage/content-page.vue
++++ b/apps/app-frontend/src/platform/adapters/hosting/manage/content-page.vue
+@@ -5,11 +5,19 @@ import {
+ 	ServersManageContentPage,
+ } from '@modrinth/ui'
+ import { useQueryClient } from '@tanstack/vue-query'
++import { onBeforeUnmount } from 'vue'
++
++import { CHANGED } from '@/features/pelican/content'
+ 
+ const client = injectModrinthClient()
+ const { serverId, worldId } = injectModrinthServerContext()
+ const queryClient = useQueryClient()
+ 
++const reload = () =>
++	queryClient.invalidateQueries({ queryKey: ['content', 'list', 'v1', serverId] })
++window.addEventListener(CHANGED, reload)
++onBeforeUnmount(() => window.removeEventListener(CHANGED, reload))
++
+ if (worldId.value) {
+ 	try {
+ 		await queryClient.ensureQueryData({
 diff --git a/apps/app-frontend/src/platform/adapters/hosting/servers-page.vue b/apps/app-frontend/src/platform/adapters/hosting/servers-page.vue
 index 2d7fcad..462f4bf 100644
 --- a/apps/app-frontend/src/platform/adapters/hosting/servers-page.vue
