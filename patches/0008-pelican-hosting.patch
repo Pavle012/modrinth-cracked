@@ -1,0 +1,371 @@
+diff --git a/apps/app-frontend/src/features/pelican/api.ts b/apps/app-frontend/src/features/pelican/api.ts
+new file mode 100644
+index 0000000..a9bfd59
+--- /dev/null
++++ b/apps/app-frontend/src/features/pelican/api.ts
+@@ -0,0 +1,45 @@
++import { fetch } from '@tauri-apps/plugin-http'
++
++export const PANEL = 'https://panel.kubabin.dev'
++const KEY = 'pelican-client-api-key'
++
++export const getKey = () => localStorage.getItem(KEY) ?? ''
++export const setKey = (key: string) =>
++	key ? localStorage.setItem(KEY, key) : localStorage.removeItem(KEY)
++
++export interface Server {
++	uuid: string
++	name: string
++	description: string | null
++	server_owner: boolean
++}
++
++export async function api<T = any>(path: string, body?: unknown): Promise<T> {
++	const response = await fetch(`${PANEL}/api/client${path}`, {
++		method: body === undefined ? 'GET' : 'POST',
++		headers: {
++			Authorization: `Bearer ${getKey()}`,
++			Accept: 'application/json',
++			'Content-Type': 'application/json',
++		},
++		body: body === undefined ? undefined : JSON.stringify(body),
++	})
++	if (!response.ok) {
++		const data = await response.json().catch(() => null)
++		throw new Error(data?.errors?.[0]?.detail ?? `Panel returned HTTP ${response.status}`)
++	}
++	return (response.status === 204 ? undefined : await response.json()) as T
++}
++
++/** Owned servers and servers shared with this user. */
++export async function listServers(): Promise<Server[]> {
++	const servers: Server[] = []
++	let page = 1
++	let pages = 1
++	do {
++		const result = await api(`?page=${page}`)
++		servers.push(...result.data.map((item: any) => item.attributes))
++		pages = result.meta?.pagination?.total_pages ?? 1
++	} while (page++ < pages)
++	return servers
++}
+diff --git a/apps/app-frontend/src/features/pelican/server-page.vue b/apps/app-frontend/src/features/pelican/server-page.vue
+new file mode 100644
+index 0000000..142f2b9
+--- /dev/null
++++ b/apps/app-frontend/src/features/pelican/server-page.vue
+@@ -0,0 +1,162 @@
++<script setup lang="ts">
++import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
++import { useRoute } from 'vue-router'
++
++import { api } from './api'
++
++const route = useRoute()
++const name = ref('')
++const state = ref('unknown')
++const stats = ref<any>(null)
++const lines = ref<string[]>([])
++const command = ref('')
++const error = ref('')
++const permissions = ref<string[]>([])
++const owner = ref(false)
++const output = ref<HTMLElement>()
++
++let socket: WebSocket | undefined
++let retry: ReturnType<typeof setTimeout> | undefined
++let generation = 0
++let id = ''
++
++const can = (permission: string) =>
++	owner.value || permissions.value.includes('*') || permissions.value.includes(permission)
++const memory = computed(() =>
++	stats.value ? `${Math.round(stats.value.memory_bytes / 1048576)} MiB` : '-',
++)
++const send = (event: string, ...args: string[]) => {
++	if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ event, args }))
++}
++
++async function append(line: string) {
++	// strip ANSI colour codes
++	lines.value.push(line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ''))
++	if (lines.value.length > 500) lines.value.splice(0, lines.value.length - 500)
++	await nextTick()
++	output.value?.scrollTo(0, output.value.scrollHeight)
++}
++
++const token = async () => (await api(`/servers/${id}/websocket`)).data
++
++async function connect(current: number) {
++	try {
++		const auth = await token()
++		if (current !== generation) return
++		const ws = new WebSocket(auth.socket)
++		socket = ws
++		ws.onopen = () => send('auth', auth.token)
++		ws.onmessage = async ({ data }) => {
++			if (current !== generation) return
++			const { event, args = [] } = JSON.parse(data)
++			if (event === 'auth success') {
++				error.value = ''
++				lines.value = []
++				send('send logs')
++				send('send stats')
++			} else if (event === 'console output' || event === 'install output') append(args[0])
++			else if (event === 'daemon message') append(`[daemon] ${args[0]}`)
++			else if (event === 'status') state.value = args[0]
++			else if (event === 'stats') {
++				stats.value = JSON.parse(args[0])
++				state.value = stats.value.state ?? state.value
++			} else if (event === 'token expiring' || event === 'token expired') {
++				try {
++					send('auth', (await token()).token)
++				} catch (e) {
++					error.value = String(e)
++				}
++			} else if (event === 'jwt error' || event === 'daemon error') error.value = args[0]
++		}
++		ws.onclose = () => {
++			if (current !== generation) return
++			error.value = 'Console disconnected, retrying. Check allowed_origins in Wings.'
++			retry = setTimeout(() => connect(current), 5000)
++		}
++	} catch (e) {
++		if (current === generation) error.value = String(e)
++	}
++}
++
++function close() {
++	generation++
++	clearTimeout(retry)
++	socket?.close()
++}
++
++async function open(serverId: string) {
++	close()
++	const current = generation
++	id = serverId
++	name.value = ''
++	state.value = 'unknown'
++	stats.value = null
++	lines.value = []
++	error.value = ''
++	permissions.value = []
++	owner.value = false
++	try {
++		const result = await api(`/servers/${id}`)
++		if (current !== generation) return
++		name.value = result.attributes.name
++		owner.value = result.meta?.is_server_owner ?? false
++		permissions.value = result.meta?.user_permissions ?? []
++		if (can('websocket.connect')) connect(current)
++		else error.value = 'You do not have console access on this server.'
++	} catch (e) {
++		if (current === generation) error.value = String(e)
++	}
++}
++
++async function power(signal: 'start' | 'stop' | 'restart' | 'kill') {
++	try {
++		await api(`/servers/${id}/power`, { signal })
++	} catch (e) {
++		error.value = String(e)
++	}
++}
++
++function submit() {
++	if (!command.value.trim()) return
++	send('send command', command.value)
++	command.value = ''
++}
++
++watch(
++	() => route.params.id,
++	(value) => (typeof value === 'string' && value ? open(value) : close()),
++	{ immediate: true },
++)
++onBeforeUnmount(close)
++</script>
++
++<template>
++	<div class="flex h-full flex-col gap-3 p-6">
++		<RouterLink to="/hosting/manage/">Back to servers</RouterLink>
++		<h1 class="m-0 text-2xl">{{ name }}</h1>
++		<p class="m-0">
++			{{ state }} · CPU {{ stats ? stats.cpu_absolute.toFixed(1) : '-' }}% · RAM {{ memory }}
++		</p>
++		<p v-if="error" class="m-0 text-red">{{ error }}</p>
++		<div class="flex gap-2">
++			<button :disabled="!can('control.start')" @click="power('start')">Start</button>
++			<button :disabled="!can('control.restart')" @click="power('restart')">Restart</button>
++			<button :disabled="!can('control.stop')" @click="power('stop')">Stop</button>
++			<button :disabled="!can('control.stop')" @click="power('kill')">Kill</button>
++		</div>
++		<pre
++			ref="output"
++			class="m-0 min-h-64 flex-1 overflow-auto whitespace-pre-wrap rounded-xl bg-bg-raised p-3"
++			>{{ lines.join('\n') }}</pre
++		>
++		<form class="flex gap-2" @submit.prevent="submit">
++			<input
++				v-model="command"
++				class="flex-1"
++				placeholder="Command"
++				:disabled="!can('control.console')"
++			/>
++			<button type="submit" :disabled="!can('control.console')">Send</button>
++		</form>
++	</div>
++</template>
+diff --git a/apps/app-frontend/src/features/pelican/servers-page.vue b/apps/app-frontend/src/features/pelican/servers-page.vue
+new file mode 100644
+index 0000000..93433db
+--- /dev/null
++++ b/apps/app-frontend/src/features/pelican/servers-page.vue
+@@ -0,0 +1,68 @@
++<script setup lang="ts">
++import { onMounted, ref } from 'vue'
++
++import { getKey, listServers, PANEL, type Server, setKey } from './api'
++
++const input = ref('')
++const connected = ref(!!getKey())
++const servers = ref<Server[]>([])
++const error = ref('')
++const loading = ref(false)
++
++async function load() {
++	if (!connected.value) return
++	loading.value = true
++	error.value = ''
++	try {
++		servers.value = await listServers()
++	} catch (e) {
++		error.value = String(e)
++	}
++	loading.value = false
++}
++
++function connect() {
++	setKey(input.value.trim())
++	input.value = ''
++	connected.value = !!getKey()
++	load()
++}
++
++function disconnect() {
++	setKey('')
++	connected.value = false
++	servers.value = []
++	error.value = ''
++}
++
++onMounted(load)
++</script>
++
++<template>
++	<div class="flex flex-col gap-3 p-6">
++		<h1 class="m-0 text-2xl">Servers</h1>
++		<p v-if="error" class="m-0 text-red">{{ error }}</p>
++		<form v-if="!connected" class="flex flex-col gap-2" @submit.prevent="connect">
++			<p class="m-0">Paste a client API key from {{ PANEL }} (your profile, API keys).</p>
++			<input v-model="input" type="password" placeholder="API key" />
++			<button type="submit">Connect</button>
++		</form>
++		<template v-else>
++			<div class="flex gap-2">
++				<button @click="load">Refresh</button>
++				<button @click="disconnect">Forget API key</button>
++			</div>
++			<p v-if="loading">Loading…</p>
++			<p v-else-if="!servers.length && !error">No servers yet.</p>
++			<RouterLink
++				v-for="server in servers"
++				:key="server.uuid"
++				:to="`/hosting/manage/${server.uuid}`"
++				class="rounded-xl bg-bg-raised p-4"
++			>
++				<strong>{{ server.name }}</strong>
++				<span v-if="!server.server_owner"> (shared with you)</span>
++			</RouterLink>
++		</template>
++	</div>
++</template>
+diff --git a/apps/app-frontend/src/routes.js b/apps/app-frontend/src/routes.js
+index 2060b14..935de1c 100644
+--- a/apps/app-frontend/src/routes.js
++++ b/apps/app-frontend/src/routes.js
+@@ -16,44 +16,12 @@ export default new createRouter({
+ 		{
+ 			path: '/hosting/manage/',
+ 			name: 'Servers',
+-			component: () => import('@/platform/adapters/hosting/servers-page.vue'),
++			component: () => import('@/features/pelican/servers-page.vue'),
+ 		},
+ 		{
+ 			path: '/hosting/manage/:id',
+ 			name: 'ServerManage',
+-			component: () => import('@/platform/adapters/hosting/manage/layout.vue'),
+-			children: [
+-				{
+-					path: 'play',
+-					name: 'ServerManagePlay',
+-					component: () => import('@/platform/adapters/hosting/manage/play-page.vue'),
+-				},
+-				{
+-					path: '',
+-					name: 'ServerManageOverview',
+-					component: () => import('@/platform/adapters/hosting/manage/overview-page.vue'),
+-				},
+-				{
+-					path: 'content',
+-					name: 'ServerManageContent',
+-					component: () => import('@/platform/adapters/hosting/manage/content-page.vue'),
+-				},
+-				{
+-					path: 'files',
+-					name: 'ServerManageFiles',
+-					component: () => import('@/platform/adapters/hosting/manage/files-page.vue'),
+-				},
+-				{
+-					path: 'backups',
+-					name: 'ServerManageBackups',
+-					component: () => import('@/platform/adapters/hosting/manage/backups-page.vue'),
+-				},
+-				{
+-					path: 'access',
+-					name: 'ServerManageAccess',
+-					component: () => import('@/platform/adapters/hosting/manage/access-page.vue'),
+-				},
+-			],
++			component: () => import('@/features/pelican/server-page.vue'),
+ 		},
+ 		{
+ 			path: '/browse/:projectType',
+diff --git a/apps/app/capabilities/plugins.json b/apps/app/capabilities/plugins.json
+index 11b5e9a..efe5ae7 100644
+--- a/apps/app/capabilities/plugins.json
++++ b/apps/app/capabilities/plugins.json
+@@ -25,6 +25,9 @@
+ 				{
+ 					"url": "https://modrinth.com/*"
+ 				},
++				{
++					"url": "https://panel.kubabin.dev/*"
++				},
+ 				{
+ 					"url": "https://*.modrinth.com/*"
+ 				},
+diff --git a/apps/app/tauri.conf.json b/apps/app/tauri.conf.json
+index 1f1b670..e125367 100644
+--- a/apps/app/tauri.conf.json
++++ b/apps/app/tauri.conf.json
+@@ -103,7 +103,7 @@
+ 			"capabilities": ["ads", "core", "plugins"],
+ 			"csp": {
+ 				"default-src": "'self' customprotocol: asset:",
+-				"connect-src": "ipc: http://ipc.localhost https://modrinth.com https://*.modrinth.com https://*.nodes.modrinth.com https://*.sentry.io https://api.mclo.gs http://textures.minecraft.net https://textures.minecraft.net https://js.stripe.com https://*.stripe.com wss://*.stripe.com https://*.intercom.io wss://*.intercom.io https://*.intercomcdn.com https://www.intercom-reporting.com https://app.getsentry.com wss://*.nodes.modrinth.com https://*.taila228c5.ts.net https://*.taila228c5.ts.net wss://*.taila228c5.ts.net https://kyros-test3.tail029726.ts.net wss://kyros-test3.tail029726.ts.net https://fill.papermc.io https://api.purpurmc.org 'self' data: blob:",
++				"connect-src": "wss: https://panel.kubabin.dev ipc: http://ipc.localhost https://modrinth.com https://*.modrinth.com https://*.nodes.modrinth.com https://*.sentry.io https://api.mclo.gs http://textures.minecraft.net https://textures.minecraft.net https://js.stripe.com https://*.stripe.com wss://*.stripe.com https://*.intercom.io wss://*.intercom.io https://*.intercomcdn.com https://www.intercom-reporting.com https://app.getsentry.com wss://*.nodes.modrinth.com https://*.taila228c5.ts.net https://*.taila228c5.ts.net wss://*.taila228c5.ts.net https://kyros-test3.tail029726.ts.net wss://kyros-test3.tail029726.ts.net https://fill.papermc.io https://api.purpurmc.org 'self' data: blob:",
+ 				"font-src": ["https://cdn.modrinth.com/fonts/", "https://js.intercomcdn.com"],
+ 				"img-src": "https: 'unsafe-inline' 'self' asset: http://asset.localhost http://textures.minecraft.net blob: data:",
+ 				"style-src": "'unsafe-inline' 'self'",
