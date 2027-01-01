@@ -1,0 +1,1367 @@
+diff --git a/apps/app-frontend/src/features/instances/bisect/BisectPanel.vue b/apps/app-frontend/src/features/instances/bisect/BisectPanel.vue
+new file mode 100644
+index 0000000..e717e59
+--- /dev/null
++++ b/apps/app-frontend/src/features/instances/bisect/BisectPanel.vue
+@@ -0,0 +1,263 @@
++<template>
++	<div
++		v-if="session || (supported && onContentTab)"
++		class="flex flex-col gap-3"
++		:class="{ 'rounded-2xl bg-bg-raised p-4': session || setup }"
++	>
++		<div v-if="!session && !setup" class="flex justify-end">
++			<Button @click="openSetup">Find problem mod</Button>
++		</div>
++
++		<template v-else-if="!session">
++			<h3 class="m-0 text-lg font-bold">Find the problem mod</h3>
++			<p class="m-0">
++				Mods are switched off in groups, keeping required dependencies together. After each test,
++				say whether the problem still happens. Your current mod selection is restored at the end.
++			</p>
++			<p class="m-0 font-semibold text-orange">
++				Opening a world without its mods can permanently delete blocks and items. Test in a new
++				world, or on a duplicate of this instance.
++			</p>
++			<details>
++				<summary class="cursor-pointer">
++					Always keep enabled ({{ pinned.length }}), e.g. a mod you need to reproduce the problem
++				</summary>
++				<input v-model="filter" type="search" placeholder="Filter mods" class="my-2 w-full" />
++				<div class="flex max-h-48 flex-col gap-1 overflow-y-auto">
++					<label v-for="mod in pinnable" :key="mod.path" class="flex cursor-pointer gap-2">
++						<input v-model="pinned" type="checkbox" :value="mod.path" />
++						{{ mod.name }}
++					</label>
++				</div>
++			</details>
++			<label class="flex cursor-pointer gap-2">
++				<input v-model="autoLaunch" type="checkbox" />
++				Launch the game for each test automatically
++			</label>
++			<label class="flex cursor-pointer gap-2">
++				<input v-model="autoCrash" type="checkbox" />
++				The problem is a crash: when the game crashes, answer “Still broken” for me
++			</label>
++			<div class="flex flex-wrap gap-2">
++				<Button
++					type="colored"
++					color="brand"
++					:disabled="busy || playing"
++					@click="start(pinned, autoLaunch, autoCrash)"
++				>
++					Start ({{ enabledCount }} mods)
++				</Button>
++				<Button @click="setup = false">Cancel</Button>
++			</div>
++		</template>
++
++		<template v-else-if="search && search.phase !== 'done'">
++			<h3 class="m-0 text-lg font-bold">Test {{ search.rounds + 1 }}: {{ title }}</h3>
++			<p class="m-0">
++				{{ enabled.length }} mods on, {{ disabled.length }} off. About {{ roundsLeft }} more
++				{{ roundsLeft === 1 ? 'test' : 'tests'
++				}}<span v-if="search.found.length">
++					for this culprit. Confirmed so far: {{ names(search.found) }}</span
++				>.
++			</p>
++			<details>
++				<summary class="cursor-pointer">Mods in this test</summary>
++				<div class="grid max-h-48 grid-cols-2 gap-3 overflow-y-auto pt-2">
++					<div>
++						<b>On</b>
++						<div v-for="mod in enabled" :key="mod.path">{{ mod.name }}</div>
++					</div>
++					<div>
++						<b>Off</b>
++						<div v-for="mod in disabled" :key="mod.path">{{ mod.name }}</div>
++					</div>
++				</div>
++			</details>
++			<p v-if="notice" class="m-0 font-semibold">{{ notice }}</p>
++			<p v-if="playing" class="m-0 text-secondary">Close the game to answer.</p>
++			<div class="flex flex-wrap gap-2">
++				<Button type="colored" color="brand" :disabled="busy || playing" @click="launch">
++					Launch test
++				</Button>
++				<Button type="colored" color="red" :disabled="busy || playing" @click="answer('broken')">
++					Still broken
++				</Button>
++				<Button type="colored" color="blue" :disabled="busy || playing" @click="answer('works')">
++					Problem is gone
++				</Button>
++				<Button v-if="search.phase === 'split'" :disabled="busy || playing" @click="answer('skip')">
++					Can’t tell
++				</Button>
++				<Button :disabled="busy || playing || !session.verdicts.length" @click="undo">Undo</Button>
++				<Button :disabled="busy || playing" @click="end()">Cancel and restore</Button>
++			</div>
++			<div class="flex flex-wrap gap-4">
++				<label class="flex cursor-pointer gap-2">
++					<input v-model="session.autoLaunch" type="checkbox" /> Auto-launch
++				</label>
++				<label class="flex cursor-pointer gap-2">
++					<input v-model="session.autoCrash" type="checkbox" /> Auto-answer crashes
++				</label>
++			</div>
++		</template>
++
++		<template v-else-if="search?.result">
++			<h3 class="m-0 text-lg font-bold">{{ summary }}</h3>
++			<ul v-if="culprits.length" class="m-0">
++				<li v-for="culprit in culprits" :key="culprit.index" class="mb-2">
++					<b>{{ culprit.name }}</b>
++					<span v-if="culprit.alsoOff.length">
++						(disabling it also disables {{ culprit.alsoOff.join(', ') }})
++					</span>
++					<Button size="sm" class="ml-2" :disabled="busy || playing" @click="end(culprit.paths)">
++						Disable and restore the rest
++					</Button>
++				</li>
++			</ul>
++			<p v-if="suspects" class="m-0">Still unresolved between: {{ suspects }}</p>
++			<div class="flex flex-wrap gap-2">
++				<Button type="colored" color="brand" :disabled="busy || playing" @click="end()">
++					Restore all mods and close
++				</Button>
++				<Button :disabled="busy || playing" @click="undo">Undo last answer</Button>
++			</div>
++		</template>
++
++		<div v-if="error" class="flex flex-wrap items-center gap-2 text-red">
++			{{ error }}
++			<Button v-if="session" size="sm" :disabled="busy" @click="retry">Retry</Button>
++		</div>
++	</div>
++</template>
++
++<script setup lang="ts">
++import { Button } from '@modrinth/ui'
++import { computed, ref } from 'vue'
++import { useRoute } from 'vue-router'
++
++import { injectInstancePage } from '@/features/instances/instance-context'
++
++import * as bisect from './search'
++import { useBisectSession } from './use-bisect-session'
++
++const context = injectInstancePage()
++const route = useRoute()
++const {
++	session,
++	search,
++	busy,
++	error,
++	notice,
++	playing,
++	scan,
++	start,
++	answer,
++	undo,
++	retry,
++	launch,
++	end,
++} = useBisectSession()
++
++const onContentTab = computed(() => String(route.name).startsWith('InstanceContent'))
++const supported = computed(() => {
++	const instance = context.instance.value
++	return (
++		instance.loader !== 'vanilla' &&
++		!instance.content_locked &&
++		!instance.quarantined &&
++		instance.shared_instance?.role !== 'member' &&
++		!context.isServerInstance.value
++	)
++})
++
++const setup = ref(false)
++const scanned = ref<bisect.ScannedMod[]>([])
++const pinned = ref<string[]>([])
++const filter = ref('')
++const autoLaunch = ref(true)
++const autoCrash = ref(false)
++
++const enabledCount = computed(() => scanned.value.filter((mod) => mod.enabled).length)
++const pinnable = computed(() =>
++	scanned.value.filter(
++		(mod) => mod.enabled && mod.name.toLowerCase().includes(filter.value.toLowerCase()),
++	),
++)
++
++async function openSetup() {
++	error.value = null
++	try {
++		scanned.value = await scan()
++		pinned.value = []
++		setup.value = true
++	} catch (e) {
++		error.value = (e as { message?: string })?.message ?? String(e)
++	}
++}
++
++const names = (units: Iterable<number>) =>
++	[...units].flatMap((i) => search.value!.units[i].mods.map((mod) => mod.name)).join(', ')
++
++const testMods = (wantOn: boolean) => {
++	const current = search.value
++	if (!current) return []
++	const on = bisect.currentTest(current)
++	return current.units.flatMap((unit, i) => (on.has(i) === wantOn ? unit.mods : []))
++}
++const enabled = computed(() => testMods(true))
++const disabled = computed(() => testMods(false))
++const roundsLeft = computed(() => (search.value ? bisect.roundsLeft(search.value) : 0))
++
++const title = computed(() => {
++	if (search.value?.phase === 'all') return 'check the problem happens with everything on'
++	if (search.value?.phase === 'confirm') {
++		return search.value.found.length
++			? 'check whether these are enough to cause it'
++			: 'check whether mods are the cause'
++	}
++	return 'narrowing it down'
++})
++
++const culprits = computed(() => {
++	const current = search.value
++	const result = current?.result
++	if (!current || !result || !('units' in result)) return []
++	return result.units.map((index) => {
++		const off = [...bisect.dependents(current.units, index)]
++		const affected = off.flatMap((i) => current.units[i].mods)
++		return {
++			index,
++			name: names([index]),
++			alsoOff: affected
++				.filter((mod) => !current.units[index].mods.includes(mod))
++				.map((m) => m.name),
++			paths: affected.map((mod) => mod.path),
++		}
++	})
++})
++
++const suspects = computed(() => {
++	const result = search.value?.result
++	return result?.kind === 'suspects' ? names(result.suspects) : ''
++})
++
++const summary = computed(() => {
++	const result = search.value?.result
++	switch (result?.kind) {
++		case 'found':
++			return result.units.length === 1
++				? 'Found the problem mod'
++				: `These ${result.units.length} mods cause the problem together`
++		case 'not-mods':
++			return session.value?.pinned.length
++				? 'The problem happens with only your always-enabled mods on'
++				: 'The problem happens without any mods, so a mod is not the cause'
++		case 'not-reproduced':
++			return 'The problem did not happen with everything on'
++		case 'inconclusive':
++			return 'Inconclusive: the results contradicted each other, so the problem may be random'
++		default:
++			return 'Narrowed down as far as your answers allow'
++	}
++})
++</script>
+diff --git a/apps/app-frontend/src/features/instances/bisect/search.ts b/apps/app-frontend/src/features/instances/bisect/search.ts
+new file mode 100644
+index 0000000..6cd6998
+--- /dev/null
++++ b/apps/app-frontend/src/features/instances/bisect/search.ts
+@@ -0,0 +1,250 @@
++// Dependency-aware search for the smallest set of mods that reproduces a
++// problem. Pure functions only, no app APIs.
++
++export interface ScannedMod {
++	path: string
++	name: string
++	enabled: boolean
++	ids: string[]
++	nested_ids: string[]
++	depends: string[]
++}
++
++/** Mods that depend on each other in a cycle, which can only be toggled together */
++export interface Unit {
++	mods: ScannedMod[]
++	requires: number[]
++}
++
++export type Verdict = 'broken' | 'works' | 'skip'
++
++export type Result =
++	| { kind: 'found'; units: number[] }
++	| { kind: 'not-mods' }
++	| { kind: 'not-reproduced' }
++	| { kind: 'inconclusive'; units: number[] }
++	| { kind: 'suspects'; units: number[]; suspects: number[] }
++
++export interface Search {
++	/** Ordered so that every unit comes after the units it requires */
++	units: Unit[]
++	/** Units the user wants enabled in every test */
++	pinned: number[]
++	/** 'all': everything on. 'confirm': only the culprits so far. 'split': halving */
++	phase: 'all' | 'confirm' | 'split' | 'done'
++	found: number[]
++	pool: number[]
++	/** pool[0..lo) is known to work, pool[0..hi) is known to be broken */
++	lo: number
++	hi: number
++	mid: number
++	skipped: number[]
++	answers: Record<string, 'broken' | 'works'>
++	rounds: number
++	result: Result | null
++}
++
++/** The enabled mods as dependency units, in dependency-first order */
++export function buildUnits(scanned: ScannedMod[]): Unit[] {
++	const mods = scanned.filter((mod) => mod.enabled)
++
++	// Prefer a mod that is the id itself, then a pure library bundle, over a
++	// mod that merely bundles a copy
++	const providers = new Map<string, number>()
++	const offer = (id: string, index: number) => {
++		if (!providers.has(id)) providers.set(id, index)
++	}
++	mods.forEach((mod, i) => mod.ids.forEach((id) => offer(id, i)))
++	mods.forEach((mod, i) => {
++		if (mod.ids.length === 0) mod.nested_ids.forEach((id) => offer(id, i))
++	})
++	mods.forEach((mod, i) => mod.nested_ids.forEach((id) => offer(id, i)))
++
++	const edges = mods.map((mod) => {
++		const own = new Set([...mod.ids, ...mod.nested_ids])
++		const required = new Set<number>()
++		for (const id of mod.depends) {
++			const provider = providers.get(id)
++			if (!own.has(id) && provider !== undefined) required.add(provider)
++		}
++		return [...required]
++	})
++
++	// Tarjan's algorithm emits strongly connected components dependencies first
++	const units: Unit[] = []
++	const unitOf = new Map<number, number>()
++	const order = new Array<number>(mods.length).fill(-1)
++	const low = new Array<number>(mods.length).fill(-1)
++	const stack: number[] = []
++	let counter = 0
++
++	const visit = (v: number) => {
++		order[v] = low[v] = counter++
++		stack.push(v)
++		for (const w of edges[v]) {
++			if (order[w] === -1) {
++				visit(w)
++				low[v] = Math.min(low[v], low[w])
++			} else if (!unitOf.has(w)) {
++				low[v] = Math.min(low[v], order[w])
++			}
++		}
++		if (low[v] !== order[v]) return
++
++		const members = stack.splice(stack.indexOf(v))
++		members.forEach((m) => unitOf.set(m, units.length))
++		const requires = new Set(members.flatMap((m) => edges[m].map((w) => unitOf.get(w)!)))
++		requires.delete(units.length)
++		units.push({ mods: members.map((m) => mods[m]), requires: [...requires] })
++	}
++	mods.forEach((_, i) => order[i] === -1 && visit(i))
++
++	return units
++}
++
++/** The given units plus everything they require */
++export function closure(units: Unit[], selected: number[]): Set<number> {
++	const result = new Set<number>()
++	const queue = [...selected]
++	while (queue.length > 0) {
++		const next = queue.pop()!
++		if (result.has(next)) continue
++		result.add(next)
++		queue.push(...units[next].requires)
++	}
++	return result
++}
++
++/** The given unit plus everything that requires it */
++export function dependents(units: Unit[], unit: number): Set<number> {
++	const result = new Set([unit])
++	// Dependents always come later in the dependency-first order
++	for (let i = unit + 1; i < units.length; i++) {
++		if (units[i].requires.some((r) => result.has(r))) result.add(i)
++	}
++	return result
++}
++
++/** The units that should be enabled for the current test */
++export function currentTest(search: Search): Set<number> {
++	const { units, pinned, phase, found, pool, mid } = search
++	if (phase === 'all' || phase === 'done') return new Set(units.keys())
++	if (phase === 'confirm') return closure(units, [...pinned, ...found])
++	return closure(units, [...pinned, ...found, ...pool.slice(0, mid)])
++}
++
++function testKey(search: Search) {
++	return [...currentTest(search)].sort((a, b) => a - b).join(',')
++}
++
++/** The untried split point closest to the middle, or null if none is left */
++function pickMid({ lo, hi, skipped }: Search): number | null {
++	const middle = Math.floor((lo + hi) / 2)
++	let best: number | null = null
++	for (let i = lo + 1; i < hi; i++) {
++		if (skipped.includes(i)) continue
++		if (best === null || Math.abs(i - middle) < Math.abs(best - middle)) best = i
++	}
++	return best
++}
++
++function finish(search: Search, result: Result): Search {
++	return { ...search, phase: 'done', result }
++}
++
++/** Moves on after pool[0..lo) and pool[0..hi) have been narrowed */
++function narrow(search: Search): Search {
++	const { units, pool, lo, hi } = search
++	if (hi - lo > 1) {
++		const mid = pickMid(search)
++		if (mid !== null) return { ...search, phase: 'split', mid }
++		return finish(search, {
++			kind: 'suspects',
++			units: search.found,
++			suspects: pool.slice(lo, hi),
++		})
++	}
++
++	// The last unit of the smallest broken prefix is needed for the problem
++	const found = [...search.found, pool[hi - 1]]
++	const covered = closure(units, [...search.pinned, ...found])
++	return {
++		...search,
++		phase: 'confirm',
++		found,
++		pool: pool.slice(0, hi - 1).filter((unit) => !covered.has(unit)),
++		skipped: [],
++	}
++}
++
++function step(search: Search, verdict: Verdict): Search {
++	switch (search.phase) {
++		case 'all':
++			return verdict === 'works'
++				? finish(search, { kind: 'not-reproduced' })
++				: { ...search, phase: 'confirm' }
++		case 'confirm':
++			if (verdict === 'broken') {
++				return finish(
++					search,
++					search.found.length === 0 ? { kind: 'not-mods' } : { kind: 'found', units: search.found },
++				)
++			}
++			if (search.pool.length === 0) {
++				return finish(search, { kind: 'inconclusive', units: search.found })
++			}
++			return narrow({ ...search, lo: 0, hi: search.pool.length })
++		case 'split':
++			if (verdict === 'skip') {
++				return narrow({ ...search, skipped: [...search.skipped, search.mid] })
++			}
++			return narrow(
++				verdict === 'broken' ? { ...search, hi: search.mid } : { ...search, lo: search.mid },
++			)
++		default:
++			return search
++	}
++}
++
++/** Applies an answer, then replays known answers for sets already tested */
++export function answer(search: Search, verdict: Verdict): Search {
++	const answers =
++		verdict === 'skip' ? search.answers : { ...search.answers, [testKey(search)]: verdict }
++	let next = step({ ...search, answers, rounds: search.rounds + 1 }, verdict)
++	while (next.phase !== 'done') {
++		const known = next.answers[testKey(next)]
++		if (!known) break
++		next = step(next, known)
++	}
++	return next
++}
++
++export function startSearch(mods: ScannedMod[], pinnedPaths: string[] = []): Search {
++	const units = buildUnits(mods)
++	const pinned = [...units.keys()].filter((i) =>
++		units[i].mods.some((mod) => pinnedPaths.includes(mod.path)),
++	)
++	const covered = closure(units, pinned)
++	return {
++		units,
++		pinned,
++		phase: 'all',
++		found: [],
++		pool: [...units.keys()].filter((i) => !covered.has(i)),
++		lo: 0,
++		hi: 0,
++		mid: 0,
++		skipped: [],
++		answers: {},
++		rounds: 0,
++		result: null,
++	}
++}
++
++/** Rough worst case for finding one more culprit */
++export function roundsLeft(search: Search): number {
++	if (search.phase === 'done') return 0
++	const size = search.phase === 'split' ? search.hi - search.lo : search.pool.length
++	const halvings = Math.ceil(Math.log2(Math.max(size, 1)))
++	return halvings + (search.phase === 'all' ? 2 : 1)
++}
+diff --git a/apps/app-frontend/src/features/instances/bisect/use-bisect-session.ts b/apps/app-frontend/src/features/instances/bisect/use-bisect-session.ts
+new file mode 100644
+index 0000000..6c8de8b
+--- /dev/null
++++ b/apps/app-frontend/src/features/instances/bisect/use-bisect-session.ts
+@@ -0,0 +1,219 @@
++import { invoke } from '@tauri-apps/api/core'
++import { computed, ref, watch } from 'vue'
++
++import { useAppEvent } from '@/composables/use-app-event'
++import { injectInstancePage } from '@/features/instances/instance-context'
++
++import * as bisect from './search'
++
++/**
++ * Only the scan and the answers are stored: the search is rebuilt by replaying
++ * them, which also makes undo trivial.
++ */
++interface Session {
++	mods: bisect.ScannedMod[]
++	pinned: string[]
++	verdicts: bisect.Verdict[]
++	autoLaunch: boolean
++	autoCrash: boolean
++}
++
++export function useBisectSession() {
++	const context = injectInstancePage()
++	const instanceId = context.instanceId.value
++	const storageKey = `mod-bisect:${instanceId}`
++
++	const load = (): Session | null => {
++		try {
++			return JSON.parse(localStorage.getItem(storageKey) ?? 'null')
++		} catch {
++			return null
++		}
++	}
++
++	const session = ref<Session | null>(load())
++	const busy = ref(false)
++	const error = ref<string | null>(null)
++	const notice = ref<string | null>(null)
++	const launchQueued = ref(false)
++
++	watch(
++		session,
++		(value) => {
++			if (value) localStorage.setItem(storageKey, JSON.stringify(value))
++			else localStorage.removeItem(storageKey)
++		},
++		{ deep: true },
++	)
++
++	const search = computed(() => {
++		const current = session.value
++		if (!current) return null
++		return current.verdicts.reduce(bisect.answer, bisect.startSearch(current.mods, current.pinned))
++	})
++
++	const scan = () =>
++		invoke<bisect.ScannedMod[]>('plugin:instance|instance_bisect_scan', {
++			instanceId,
++			loader: context.instance.value.loader,
++		})
++
++	const toggle = (enable: string[], disable: string[]) =>
++		invoke('plugin:instance|instance_bisect_apply', { instanceId, enable, disable })
++
++	async function guard(task: () => Promise<void>) {
++		if (busy.value) return
++		busy.value = true
++		error.value = null
++		try {
++			await task()
++		} catch (e) {
++			launchQueued.value = false
++			error.value = (e as { message?: string })?.message ?? String(e)
++		} finally {
++			busy.value = false
++		}
++	}
++
++	/** Makes the mods folder match the current test. Safe to repeat. */
++	async function apply() {
++		const current = search.value
++		if (!current || !session.value) return
++		if (context.playing.value) throw new Error('Close the game first.')
++
++		const present = new Set((await scan()).map((mod) => mod.path))
++		const known = new Set(session.value.mods.map((mod) => mod.path))
++		const changed = present.size !== known.size || [...known].some((path) => !present.has(path))
++		// Restoring must still work after mods were added or removed
++		if (changed && current.phase !== 'done') {
++			throw new Error(
++				'Mods were added, removed or updated during the search. Cancel it (this restores your mods) and start again.',
++			)
++		}
++
++		const on = bisect.currentTest(current)
++		const enable: string[] = []
++		const disable: string[] = []
++		current.units.forEach((unit, i) => {
++			for (const mod of unit.mods) {
++				if (present.has(mod.path)) (on.has(i) ? enable : disable).push(mod.path)
++			}
++		})
++		await toggle(enable, disable)
++	}
++
++	function afterChange() {
++		launchQueued.value =
++			!!session.value?.autoLaunch && !!search.value && search.value.phase !== 'done'
++		return launchWhenReady()
++	}
++
++	// The play state can lag behind the exit event, and play() ignores calls while playing
++	async function launchWhenReady() {
++		if (!launchQueued.value || context.playing.value) return
++		launchQueued.value = false
++		await context.play()
++	}
++	let crashQueued = false
++
++	async function answerCrash() {
++		if (!crashQueued || context.playing.value) return
++		crashQueued = false
++		await answer('broken')
++		notice.value = 'The game crashed, so that test was answered “Still broken”.'
++	}
++
++	// The exit event can arrive before the play state updates
++	watch(
++		() => context.playing.value,
++		async () => {
++			await answerCrash()
++			await launchWhenReady()
++		},
++	)
++
++	const start = (pinned: string[], autoLaunch: boolean, autoCrash: boolean) =>
++		guard(async () => {
++			notice.value = null
++			const mods = await scan()
++			if (!mods.some((mod) => mod.enabled)) throw new Error('There are no enabled mods to test.')
++			session.value = { mods, pinned, verdicts: [], autoLaunch, autoCrash }
++			await apply()
++			await afterChange()
++		})
++
++	const answer = (verdict: bisect.Verdict) =>
++		guard(async () => {
++			if (!session.value || search.value?.phase === 'done') return
++			if (context.playing.value) throw new Error('Close the game before answering.')
++			notice.value = null
++			session.value.verdicts.push(verdict)
++			await apply()
++			await afterChange()
++		})
++
++	const undo = () =>
++		guard(async () => {
++			if (context.playing.value) throw new Error('Close the game first.')
++			notice.value = null
++			session.value?.verdicts.pop()
++			launchQueued.value = false
++			await apply()
++		})
++
++	const retry = () => guard(apply)
++
++	const launch = () =>
++		guard(async () => {
++			await apply()
++			await context.play()
++		})
++
++	/** Restores the original mods, minus `disable`, and ends the search */
++	const end = (disable: string[] = []) =>
++		guard(async () => {
++			if (!session.value) return
++			if (context.playing.value) throw new Error('Close the game first.')
++			launchQueued.value = false
++			const present = new Set((await scan()).map((mod) => mod.path))
++			const enable = session.value.mods
++				.filter((mod) => mod.enabled && present.has(mod.path) && !disable.includes(mod.path))
++				.map((mod) => mod.path)
++			await toggle(
++				enable,
++				disable.filter((path) => present.has(path)),
++			)
++			session.value = null
++		})
++
++	useAppEvent('process', (event) => {
++		if (event.instance_id !== instanceId || event.event !== 'finished') return
++		if (!session.value || search.value?.phase === 'done') return
++		if (event.message === 'Crashed process') {
++			if (session.value.autoCrash) {
++				crashQueued = true
++				void answerCrash()
++			} else {
++				notice.value = 'The game exited with an error.'
++			}
++		} else {
++			notice.value = 'The game closed. Did the problem happen?'
++		}
++	})
++
++	return {
++		session,
++		search,
++		busy,
++		error,
++		notice,
++		playing: context.playing,
++		scan,
++		start,
++		answer,
++		undo,
++		retry,
++		launch,
++		end,
++	}
++}
+diff --git a/apps/app-frontend/src/pages/instance/layout.vue b/apps/app-frontend/src/pages/instance/layout.vue
+index 57b7829..1d0094c 100644
+--- a/apps/app-frontend/src/pages/instance/layout.vue
++++ b/apps/app-frontend/src/pages/instance/layout.vue
+@@ -80,6 +80,7 @@
+ 					@delete="requestInstanceDeletion"
+ 					@review-update="reviewSharedInstanceUpdate"
+ 				/>
++				<BisectPanel :key="instance.id" class="mb-4" />
+ 				<div ref="contentHeaderTarget" />
+ 			</Collapsible>
+ 		</div>
+@@ -139,6 +140,7 @@ import { useAppEvent } from '@/composables/use-app-event'
+ import { useAppSettings } from '@/composables/use-app-settings.ts'
+ import { handleSevereError } from '@/composables/use-error.js'
+ import { useInstanceConsole } from '@/composables/useInstanceConsole'
++import BisectPanel from '@/features/instances/bisect/BisectPanel.vue'
+ import { injectInstanceActions } from '@/features/instances/instance-actions/context'
+ import { provideInstancePage } from '@/features/instances/instance-context'
+ import { injectInstanceLaunchState } from '@/features/instances/launch-state'
+diff --git a/apps/app/build.rs b/apps/app/build.rs
+index f14ed21..8e7ff10 100644
+--- a/apps/app/build.rs
++++ b/apps/app/build.rs
+@@ -313,6 +313,8 @@ fn main() {
+                         "instance_add_project_from_path",
+                         "instance_is_file_on_modrinth",
+                         "instance_toggle_disable_project",
++                        "instance_bisect_scan",
++                        "instance_bisect_apply",
+                         "instance_set_project_locked",
+                         "instance_remove_project",
+                         "instance_update_managed_modrinth_version",
+diff --git a/apps/app/src/api/instance.rs b/apps/app/src/api/instance.rs
+index 48a260a..f28c3e8 100644
+--- a/apps/app/src/api/instance.rs
++++ b/apps/app/src/api/instance.rs
+@@ -108,6 +108,8 @@ pub fn init<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+             instance_add_project_from_path,
+             instance_is_file_on_modrinth,
+             instance_toggle_disable_project,
++            instance_bisect_scan,
++            instance_bisect_apply,
+             instance_set_project_locked,
+             instance_remove_project,
+             instance_update_managed_modrinth_version,
+@@ -1362,6 +1364,24 @@ pub async fn instance_toggle_disable_project(
+     .await?)
+ }
+ 
++#[tauri::command]
++pub async fn instance_bisect_scan(
++    instance_id: &str,
++    loader: &str,
++) -> Result<Vec<theseus::instance::BisectMod>> {
++    Ok(theseus::instance::bisect_scan(instance_id, loader).await?)
++}
++
++#[tauri::command]
++pub async fn instance_bisect_apply(
++    instance_id: &str,
++    enable: Vec<String>,
++    disable: Vec<String>,
++) -> Result<()> {
++    theseus::instance::bisect_apply(instance_id, enable, disable).await?;
++    Ok(())
++}
++
+ #[tauri::command]
+ pub async fn instance_set_project_locked(
+     instance_id: &str,
+diff --git a/packages/app-lib/src/api/instance.rs b/packages/app-lib/src/api/instance.rs
+index 0d07d86..c3ef881 100644
+--- a/packages/app-lib/src/api/instance.rs
++++ b/packages/app-lib/src/api/instance.rs
+@@ -17,6 +17,7 @@ mod hidden;
+ mod icon;
+ mod install;
+ mod lifecycle;
++mod mod_bisect;
+ mod paths;
+ mod projects;
+ mod run;
+@@ -65,6 +66,7 @@ pub(crate) use self::icon::{
+ pub use self::install::{get_optimal_jre_key, get_recommended_java_version};
+ pub(crate) use self::lifecycle::create;
+ pub use self::lifecycle::{edit, remove, set_synced_option};
++pub use self::mod_bisect::{BisectMod, bisect_apply, bisect_scan};
+ pub use self::paths::{get_full_path, get_mod_full_path};
+ pub use self::projects::{
+     InstallProjectWithDependenciesRequest, add_project_from_path,
+diff --git a/packages/app-lib/src/api/instance/mod_bisect.rs b/packages/app-lib/src/api/instance/mod_bisect.rs
+new file mode 100644
+index 0000000..b442b6a
+--- /dev/null
++++ b/packages/app-lib/src/api/instance/mod_bisect.rs
+@@ -0,0 +1,453 @@
++//! Backend for the "find the problem mod" search: reads mod ids and required
++//! dependencies out of the jars, and enables/disables many mods at once.
++
++use std::collections::BTreeSet;
++use std::io::{Cursor, Read, Seek};
++use std::path::Path;
++
++use serde::Serialize;
++use zip::ZipArchive;
++
++use crate::State;
++use crate::event::InstancePayloadType;
++use crate::event::emit::emit_instance;
++
++const MAX_NESTING: u8 = 4;
++const MAX_NESTED_JAR_BYTES: u64 = 128 * 1024 * 1024;
++
++#[derive(Serialize, Debug, Clone)]
++pub struct BisectMod {
++    /// Path without the `.disabled` suffix, e.g. `mods/sodium.jar`
++    pub path: String,
++    pub name: String,
++    pub enabled: bool,
++    /// Mod ids declared by the jar itself
++    pub ids: BTreeSet<String>,
++    /// Mod ids of the jars bundled inside it
++    pub nested_ids: BTreeSet<String>,
++    /// Required mod ids, including those required by bundled jars
++    pub depends: BTreeSet<String>,
++}
++
++#[derive(Default, Debug)]
++struct JarMeta {
++    name: Option<String>,
++    ids: BTreeSet<String>,
++    nested_ids: BTreeSet<String>,
++    depends: BTreeSet<String>,
++}
++
++/// Fabric ids use `-`, their NeoForge ports (Sinytra) use `_`
++fn normalize(id: &str) -> String {
++    let id = id.to_ascii_lowercase().replace('-', "_");
++    if id == "fabric" {
++        "fabric_api".to_string()
++    } else {
++        id
++    }
++}
++
++/// Ids provided by the game or loader, which can't be disabled
++fn is_builtin(id: &str) -> bool {
++    matches!(
++        id,
++        "minecraft"
++            | "java"
++            | "neoforge"
++            | "forge"
++            | "fabricloader"
++            | "fabric_loader"
++            | "quilt_loader"
++            | "mixinextras"
++    )
++}
++
++fn read_entry<R: Read + Seek>(
++    archive: &mut ZipArchive<R>,
++    name: &str,
++) -> Option<Vec<u8>> {
++    let entry = archive.by_name(name).ok()?;
++    let mut bytes = Vec::new();
++    entry
++        .take(MAX_NESTED_JAR_BYTES)
++        .read_to_end(&mut bytes)
++        .ok()?;
++    Some(bytes)
++}
++
++fn parse_fabric(
++    bytes: &[u8],
++    meta: &mut JarMeta,
++    nested: &mut BTreeSet<String>,
++) {
++    // Fabric accepts raw line breaks inside strings, serde_json does not
++    let text: String = String::from_utf8_lossy(bytes)
++        .trim_start_matches('\u{feff}')
++        .chars()
++        .map(|c| if c.is_control() { ' ' } else { c })
++        .collect();
++    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
++        return;
++    };
++
++    meta.name = json["name"].as_str().map(str::to_string);
++    if let Some(id) = json["id"].as_str() {
++        meta.ids.insert(normalize(id));
++    }
++    for id in json["provides"].as_array().into_iter().flatten() {
++        if let Some(id) = id.as_str() {
++            meta.ids.insert(normalize(id));
++        }
++    }
++    if let Some(depends) = json["depends"].as_object() {
++        meta.depends.extend(depends.keys().map(|id| normalize(id)));
++    }
++    for jar in json["jars"].as_array().into_iter().flatten() {
++        if let Some(file) = jar["file"].as_str() {
++            nested.insert(file.to_string());
++        }
++    }
++}
++
++fn parse_quilt(
++    bytes: &[u8],
++    meta: &mut JarMeta,
++    nested: &mut BTreeSet<String>,
++) {
++    let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) else {
++        return;
++    };
++    let quilt = &json["quilt_loader"];
++
++    meta.name = quilt["metadata"]["name"].as_str().map(str::to_string);
++    if let Some(id) = quilt["id"].as_str() {
++        meta.ids.insert(normalize(id));
++    }
++    // Entries are either "id" or {"id": .., "optional": ..}
++    let id_of = |entry: &serde_json::Value| {
++        entry.as_str().or(entry["id"].as_str()).map(normalize)
++    };
++    for entry in quilt["provides"].as_array().into_iter().flatten() {
++        meta.ids.extend(id_of(entry));
++    }
++    for entry in quilt["depends"].as_array().into_iter().flatten() {
++        if entry["optional"].as_bool() != Some(true) {
++            meta.depends.extend(id_of(entry));
++        }
++    }
++    for jar in quilt["jars"].as_array().into_iter().flatten() {
++        if let Some(file) = jar.as_str() {
++            nested.insert(file.to_string());
++        }
++    }
++}
++
++fn parse_toml(bytes: &[u8], meta: &mut JarMeta) {
++    let text = String::from_utf8_lossy(bytes);
++    let Ok(table) =
++        toml::from_str::<toml::Table>(text.trim_start_matches('\u{feff}'))
++    else {
++        return;
++    };
++
++    let mods = table.get("mods").and_then(|v| v.as_array());
++    for entry in mods.into_iter().flatten() {
++        if let Some(id) = entry.get("modId").and_then(|v| v.as_str()) {
++            meta.ids.insert(normalize(id));
++        }
++        if meta.name.is_none() {
++            meta.name = entry
++                .get("displayName")
++                .and_then(|v| v.as_str())
++                .map(str::to_string);
++        }
++    }
++
++    // A language loader such as Kotlin for Forge is a dependency even when
++    // it isn't listed as one
++    if let Some(language) = table.get("modLoader").and_then(|v| v.as_str())
++        && !matches!(language, "javafml" | "lowcodefml")
++    {
++        meta.depends.insert(normalize(language));
++    }
++
++    let Some(dependencies) =
++        table.get("dependencies").and_then(|v| v.as_table())
++    else {
++        return;
++    };
++    for entry in dependencies.values().filter_map(|v| v.as_array()).flatten() {
++        let required = match entry.get("type").and_then(|v| v.as_str()) {
++            Some(kind) => kind.eq_ignore_ascii_case("required"),
++            None => entry
++                .get("mandatory")
++                .and_then(|v| v.as_bool())
++                .unwrap_or(true),
++        };
++        let server_only = entry
++            .get("side")
++            .and_then(|v| v.as_str())
++            .is_some_and(|side| side.eq_ignore_ascii_case("server"));
++        if required
++            && !server_only
++            && let Some(id) = entry.get("modId").and_then(|v| v.as_str())
++        {
++            meta.depends.insert(normalize(id));
++        }
++    }
++}
++
++fn read_jar<R: Read + Seek>(
++    archive: &mut ZipArchive<R>,
++    loader: &str,
++    depth: u8,
++) -> JarMeta {
++    let mut meta = JarMeta::default();
++    let mut nested = BTreeSet::new();
++    let forge_like = matches!(loader, "neoforge" | "forge");
++
++    let toml = if forge_like {
++        read_entry(archive, "META-INF/neoforge.mods.toml")
++            .or_else(|| read_entry(archive, "META-INF/mods.toml"))
++    } else {
++        None
++    };
++
++    let quilt = if loader == "quilt" {
++        read_entry(archive, "quilt.mod.json")
++    } else {
++        None
++    };
++
++    if let Some(toml) = toml {
++        parse_toml(&toml, &mut meta);
++    } else if let Some(json) = quilt {
++        parse_quilt(&json, &mut meta, &mut nested);
++    } else if let Some(json) = read_entry(archive, "fabric.mod.json") {
++        parse_fabric(&json, &mut meta, &mut nested);
++        // A Fabric-only mod on (Neo)Forge is loaded by Sinytra Connector
++        if forge_like && !meta.ids.is_empty() {
++            meta.depends.insert("connector".to_string());
++        }
++    }
++
++    if forge_like
++        && let Some(bytes) =
++            read_entry(archive, "META-INF/jarjar/metadata.json")
++        && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
++    {
++        for jar in json["jars"].as_array().into_iter().flatten() {
++            if let Some(path) = jar["path"].as_str() {
++                nested.insert(path.to_string());
++            }
++        }
++    }
++
++    if depth < MAX_NESTING {
++        for path in nested {
++            let Some(bytes) = read_entry(archive, &path) else {
++                continue;
++            };
++            let Ok(mut inner) = ZipArchive::new(Cursor::new(bytes)) else {
++                continue;
++            };
++            let inner = read_jar(&mut inner, loader, depth + 1);
++            meta.nested_ids.extend(inner.ids);
++            meta.nested_ids.extend(inner.nested_ids);
++            meta.depends.extend(inner.depends);
++        }
++    }
++
++    meta.depends.retain(|id| !is_builtin(id));
++    meta
++}
++
++fn scan_dir(mods_dir: &Path, loader: &str) -> std::io::Result<Vec<BisectMod>> {
++    let mut mods = Vec::new();
++    if !mods_dir.is_dir() {
++        return Ok(mods);
++    }
++
++    for entry in std::fs::read_dir(mods_dir)? {
++        let entry = entry?;
++        let file_name = entry.file_name().to_string_lossy().into_owned();
++        let (base_name, enabled) = match file_name.strip_suffix(".disabled") {
++            Some(base) => (base, false),
++            None => (file_name.as_str(), true),
++        };
++        if !base_name.ends_with(".jar") || entry.path().is_dir() {
++            continue;
++        }
++
++        // A jar that can't be read is still searched, just without metadata
++        let meta = std::fs::File::open(entry.path())
++            .ok()
++            .and_then(|file| {
++                ZipArchive::new(std::io::BufReader::new(file)).ok()
++            })
++            .map(|mut archive| read_jar(&mut archive, loader, 0))
++            .unwrap_or_default();
++
++        mods.push(BisectMod {
++            path: format!("mods/{base_name}"),
++            name: meta.name.unwrap_or_else(|| base_name.to_string()),
++            enabled,
++            ids: meta.ids,
++            nested_ids: meta.nested_ids,
++            depends: meta.depends,
++        });
++    }
++
++    mods.sort_by(|a, b| a.path.cmp(&b.path));
++    Ok(mods)
++}
++
++#[tracing::instrument]
++pub async fn bisect_scan(
++    instance_id: &str,
++    loader: &str,
++) -> crate::Result<Vec<BisectMod>> {
++    let mods_dir = super::get_full_path(instance_id).await?.join("mods");
++    let loader = loader.to_string();
++    let mods =
++        tokio::task::spawn_blocking(move || scan_dir(&mods_dir, &loader))
++            .await??;
++    Ok(mods)
++}
++
++/// Enables and disables mods, refreshing the UI only once at the end
++#[tracing::instrument]
++pub async fn bisect_apply(
++    instance_id: &str,
++    enable: Vec<String>,
++    disable: Vec<String>,
++) -> crate::Result<()> {
++    let state = State::get().await?;
++    let root = super::get_full_path(instance_id).await?;
++    let changes = disable
++        .iter()
++        .map(|path| (path, false))
++        .chain(enable.iter().map(|path| (path, true)));
++
++    let mut result = Ok(());
++    for (path, enabled) in changes {
++        let current = if enabled {
++            root.join(path)
++        } else {
++            root.join(format!("{path}.disabled"))
++        };
++        if current.is_file() {
++            continue;
++        }
++
++        result = async {
++            super::projects::ensure_shared_instance_can_modify_project(
++                instance_id,
++                path,
++                &state,
++            )
++            .await?;
++            crate::state::instances::commands::toggle_disable_project(
++                instance_id,
++                path,
++                Some(enabled),
++                &state,
++            )
++            .await?;
++            Ok::<_, crate::Error>(())
++        }
++        .await;
++        if result.is_err() {
++            break;
++        }
++    }
++
++    emit_instance(instance_id, InstancePayloadType::Edited).await?;
++    result
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::Write;
++    use zip::write::SimpleFileOptions;
++
++    fn jar(files: &[(&str, &[u8])]) -> Vec<u8> {
++        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
++        for (name, bytes) in files {
++            writer
++                .start_file(*name, SimpleFileOptions::default())
++                .unwrap();
++            writer.write_all(bytes).unwrap();
++        }
++        writer.finish().unwrap().into_inner()
++    }
++
++    fn read(bytes: Vec<u8>, loader: &str) -> JarMeta {
++        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
++        read_jar(&mut archive, loader, 0)
++    }
++
++    fn set(ids: &[&str]) -> BTreeSet<String> {
++        ids.iter().map(|id| id.to_string()).collect()
++    }
++
++    #[test]
++    fn reads_fabric_metadata_and_bundled_jars() {
++        let inner = jar(&[("fabric.mod.json", br#"{"id":"cloth-config"}"#)]);
++        let outer = jar(&[
++            (
++                "fabric.mod.json",
++                b"{\"id\":\"a\",\"description\":\"two\nlines\",\
++                  \"depends\":{\"minecraft\":\"*\",\"fabric\":\"*\"},\
++                  \"jars\":[{\"file\":\"META-INF/jars/c.jar\"}]}",
++            ),
++            ("META-INF/jars/c.jar", &inner),
++        ]);
++
++        let meta = read(outer, "fabric");
++        assert_eq!(meta.ids, set(&["a"]));
++        assert_eq!(meta.nested_ids, set(&["cloth_config"]));
++        assert_eq!(meta.depends, set(&["fabric_api"]));
++    }
++
++    #[test]
++    fn reads_only_required_client_neoforge_dependencies() {
++        let toml = br#"
++modLoader = "kotlinforforge"
++[[mods]]
++modId = "a"
++displayName = "Mod A"
++[[dependencies.a]]
++modId = "needed"
++type = "required"
++[[dependencies.a]]
++modId = "maybe"
++type = "optional"
++[[dependencies.a]]
++modId = "serveronly"
++side = "SERVER"
++[[dependencies.a]]
++modId = "neoforge"
++"#;
++        let meta =
++            read(jar(&[("META-INF/neoforge.mods.toml", toml)]), "neoforge");
++        assert_eq!(meta.name.as_deref(), Some("Mod A"));
++        assert_eq!(meta.depends, set(&["kotlinforforge", "needed"]));
++    }
++
++    #[test]
++    fn reads_required_quilt_dependencies() {
++        let json = br#"{"quilt_loader":{"id":"a","depends":
++            ["needed",{"id":"maybe","optional":true},{"id":"quilt_loader"}]}}"#;
++        let meta = read(jar(&[("quilt.mod.json", json)]), "quilt");
++        assert_eq!(meta.ids, set(&["a"]));
++        assert_eq!(meta.depends, set(&["needed"]));
++    }
++
++    #[test]
++    fn fabric_mods_on_neoforge_need_connector() {
++        let bytes = jar(&[("fabric.mod.json", br#"{"id":"a"}"#)]);
++        assert_eq!(read(bytes, "neoforge").depends, set(&["connector"]));
++    }
++}
+diff --git a/packages/app-lib/src/api/instance/projects.rs b/packages/app-lib/src/api/instance/projects.rs
+index f01ca02..e4c0fde 100644
+--- a/packages/app-lib/src/api/instance/projects.rs
++++ b/packages/app-lib/src/api/instance/projects.rs
+@@ -308,7 +308,7 @@ pub async fn set_project_locked(
+     Ok(())
+ }
+ 
+-async fn ensure_shared_instance_can_modify_project(
++pub(super) async fn ensure_shared_instance_can_modify_project(
+     instance_id: &str,
+     project_path: &str,
+     state: &State,
+diff --git a/packages/app-lib/src/state/process.rs b/packages/app-lib/src/state/process.rs
+index 8bded90..963cfcd 100644
+--- a/packages/app-lib/src/state/process.rs
++++ b/packages/app-lib/src/state/process.rs
+@@ -8,7 +8,7 @@ use crate::util::io::{IOError, OpenMode, open_no_follow};
+ use crate::util::rpc::RpcServer;
+ use anyhow::Context;
+ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+-use dashmap::DashMap;
++use dashmap::{DashMap, DashSet};
+ use modrinth_sandbox::{
+     SandboxChild, SandboxEnv, SandboxExitStatus, minecraft::MinecraftCommand,
+ };
+@@ -190,6 +190,8 @@ pub(crate) async fn instance_has_running_process(
+ 
+ pub struct ProcessManager {
+     processes: DashMap<Uuid, Process>,
++    /// Processes the user stopped, so their exit isn't reported as a crash
++    stopped: DashSet<Uuid>,
+ }
+ 
+ impl Default for ProcessManager {
+@@ -202,6 +204,7 @@ impl ProcessManager {
+     pub fn new() -> Self {
+         Self {
+             processes: DashMap::new(),
++            stopped: DashSet::new(),
+         }
+     }
+ 
+@@ -559,6 +562,7 @@ impl ProcessManager {
+ 
+     pub async fn kill(&self, id: Uuid) -> crate::Result<()> {
+         if let Some(mut process) = self.processes.get_mut(&id) {
++            self.stopped.insert(id);
+             process
+                 .child
+                 .kill()
+@@ -1128,7 +1132,14 @@ impl Process {
+             &instance_id,
+             uuid,
+             ProcessPayloadType::Finished,
+-            "Exited process",
++            // The frontend's mod bisect reads these
++            if state.process_manager.stopped.remove(&uuid).is_some() {
++                "Stopped process"
++            } else if mc_exit_status.success() {
++                "Exited process"
++            } else {
++                "Crashed process"
++            },
+         )
+         .await?;
+ 
